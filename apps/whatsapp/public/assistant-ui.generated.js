@@ -26904,6 +26904,7 @@ function Ew({ ctx: e, request: t, useDraft: n, active: r, api: i, draftPrompt: a
 		let l = String(n || "").trim();
 		if (!l && !o.length) return "";
 		if (!e.account || !e.chat) throw Error("Selecciona una conversación para consultar.");
+		i &&= e.allowSend !== !1;
 		let u = `answer-${a}`;
 		ve.current = a;
 		let d = {
@@ -27030,6 +27031,7 @@ function Ew({ ctx: e, request: t, useDraft: n, active: r, api: i, draftPrompt: a
 	}, [
 		e.account,
 		e.chat,
+		e.allowSend,
 		ke,
 		Ae,
 		t,

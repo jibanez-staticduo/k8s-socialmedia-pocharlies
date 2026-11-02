@@ -328,6 +328,7 @@ function clientWithFakeSock(): { client: BaileysClient; relayed: unknown[] } {
   (client as any).meJid = ME;
   (client as any).sock = {
     user: { id: ME },
+    groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
     relayMessage: async (jid: string, message: unknown, options: unknown) => {
       relayed.push({ jid, message, options });
       return 'RELAYED';
@@ -554,6 +555,7 @@ test('poll vote API retries a lost response without another relay and accepts a 
     createRouter(
       {
         isConnected: () => true,
+        getChatSendPermission: async () => ({ canSend: true, reason: 'allowed' }),
         isIngestEnabled: () => true,
         sendPollVote: async (
           chatId: string,

@@ -241,6 +241,7 @@ function PrivateChat({ctx, request, useDraft, active, api, draftPrompt, draftLab
     const message = String(text || '').trim();
     if (!message && !images.length) return '';
     if (!ctx.account || !ctx.chat) throw new Error('Selecciona una conversación para consultar.');
+    allowSend = allowSend && ctx.allowSend !== false;
     const assistantId = `answer-${userId}`;
     currentTurnRef.current = userId;
     const turnState = {userId, text: message, options: {allowPropose, allowSend, userId, images}, cancelled: false, dispatched: false, controller: new AbortController()};
@@ -317,7 +318,7 @@ function PrivateChat({ctx, request, useDraft, active, api, draftPrompt, draftLab
       currentTurnRef.current = null;
       setActivity(null);
     }
-  }, [ctx.account, ctx.chat, loadHistory, refreshProposals, request, shownPrompt]);
+  }, [ctx.account, ctx.chat, ctx.allowSend, loadHistory, refreshProposals, request, shownPrompt]);
 
   const enqueue = useCallback(task => {
     api.pending = (api.pending || 0) + 1;

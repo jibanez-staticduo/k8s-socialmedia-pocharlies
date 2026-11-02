@@ -989,6 +989,7 @@ function recordingClient(): { client: Partial<BaileysClient>; seen: string[] } {
   const seen: string[] = [];
   const client = {
     isConnected: () => true,
+    getChatSendPermission: async () => ({ canSend: true, reason: 'allowed' }),
     getCachedState: () => 'CONNECTED',
     isIngestEnabled: () => false,
     sendPoll: async (chatId: string, poll: unknown, options: any) => {
@@ -1179,6 +1180,7 @@ function claimingClient(): { client: Partial<BaileysClient>; sent: string[]; fai
   };
   const client = {
     isConnected: () => true,
+    getChatSendPermission: async () => ({ canSend: true, reason: 'allowed' }),
     getCachedState: () => 'CONNECTED',
     isIngestEnabled: () => true,
     sendPoll: send('poll'),

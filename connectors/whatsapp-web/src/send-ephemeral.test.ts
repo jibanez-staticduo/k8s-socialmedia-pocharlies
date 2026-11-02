@@ -132,6 +132,7 @@ function makeClient(options: BaileysClientOptions = {}): { client: BaileysClient
     signalRepository: {
       lidMapping: { getLIDForPN: async () => null, getPNForLID: async () => null },
     },
+    groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
     sendMessage: async (jid: string, content: any, opts: any) => {
       sent.push({ jid, content, opts });
       n += 1;

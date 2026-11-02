@@ -120,6 +120,7 @@ test('snapshot database latency cannot time out an accepted group transport', as
     { participantId: '123@s.whatsapp.net', aliases: ['123@s.whatsapp.net'], name: null },
   ];
   client.sock = {
+    groupMetadata: async () => ({ id: '1@g.us', participants: [], announce: false }),
     sendMessage: async () => ({ key: { id: 'ACCEPTED', fromMe: true, remoteJid: '1@g.us' } }),
   };
   const prior = pg.Pool.prototype.connect;

@@ -507,6 +507,13 @@ export class MCPServer {
       return this.errorResponse('unsupported_capability', 'External writes are disabled');
     }
 
+    // Check /chats/:chatId/send-permission before proposals or local send ledgers.
+    try {
+      await this.preflightWhatsAppMessageCreation(definition.handler, args);
+    } catch (error) {
+      return this.errorResponse(this.errorCode(error), safeError(error), error);
+    }
+
     const execute = async () => {
       try {
         const legacyResult = await this.dispatchCanonicalTool(definition.handler, args);
@@ -605,6 +612,72 @@ export class MCPServer {
       }
     }
     return response;
+  }
+
+  private async preflightWhatsAppMessageCreation(
+    handler: string,
+    args: Record<string, any>
+  ): Promise<void> {
+    let account: string;
+    let chatId: string;
+    if (handler === 'sendCurrentChat' || handler === 'deliverCurrentChat') {
+      const scope = verifyCurrentChatCapability(
+        args.capability,
+        handler === 'sendCurrentChat' ? 'propose' : 'send'
+      );
+      account = scope.account;
+      chatId = this.whatsAppProviderJid(scope.chat, account, 'chat');
+    } else {
+      if (args.channel !== 'whatsapp') return;
+      if (
+        ![
+          'sendMessage',
+          'forwardMessage',
+          'sendDraft',
+          'sendPoll',
+          'sendEvent',
+          'sendSticker',
+          'sendGif',
+          'shareContact',
+        ].includes(handler)
+      ) return;
+      account = this.account(args);
+      if (handler === 'sendDraft') {
+        const draftId = this.string(args, 'sendToken').match(/^send-(.+)-(\d+)$/)?.[1];
+        if (!draftId) return;
+        await this.requireDraftAccount(draftId, normalizeAccount(account));
+        const draft = await this.draftService.getDraftById(draftId);
+        if (!draft) return;
+        chatId = this.whatsAppProviderJid(draft.conversationId, account, 'conversationId');
+      } else {
+        // Forwarding checks the destination; the source remains readable.
+        chatId = this.whatsAppProviderTarget(args);
+      }
+    }
+    if (!isGroupJid(chatId)) return;
+    const permission = asObject(
+      await this.connectorCall(
+        this.waUrl(account),
+        'GET',
+        `/api/v1/chats/${encodeURIComponent(chatId)}/send-permission`
+      )
+    );
+    if (
+      permission.chatId !== chatId ||
+      permission.isGroup !== true ||
+      typeof permission.canSend !== 'boolean' ||
+      !['allowed', 'admins_only', 'metadata_unavailable'].includes(permission.reason)
+    ) {
+      throw this.canonicalError('provider_error', 'WhatsApp group send permission is unavailable');
+    }
+    if (permission.canSend === true && permission.reason === 'allowed') return;
+    throw this.canonicalError(
+      permission.reason === 'admins_only' ? 'forbidden' : 'provider_error',
+      permission.reason === 'admins_only'
+        ? 'Only group administrators can send messages to this WhatsApp announcement group'
+        : 'WhatsApp group send permission could not be verified; retry when metadata is available',
+      { accountId: account, ...permission }
+    );
   }
 
   private validateCanonicalArguments(

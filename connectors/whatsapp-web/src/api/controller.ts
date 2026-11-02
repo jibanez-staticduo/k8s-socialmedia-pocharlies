@@ -45,6 +45,7 @@ import {
 } from '../contact-sync';
 import { MessageUnavailableError } from '../durable-message-store';
 import { MessageMutationError } from '../message-mutations';
+import { GroupSendPermissionError } from '../group-send-permission';
 import { parsePinRequest, parseStarredQuery, parseStarRequest } from '../message-stars-pins';
 import {
   parseChannelPostsQuery,
@@ -515,6 +516,8 @@ function statusForSendFailure(
   if (failureClass === 'disabled_sending') return 403;
   if (failureClass === 'disconnected') return 503;
   if (failureClass === 'account_restricted') return 403;
+  if (failureClass === 'group_send_forbidden') return 403;
+  if (failureClass === 'group_send_permission_unavailable') return 503;
   if (failureClass === 'timeout') return 504;
   if (failureClass === 'missing_session' || failureClass === 'group_metadata') return 424;
   if (failureClass === 'invalid_recipient') return 422;
@@ -528,6 +531,11 @@ function statusForSendFailure(
  * answer 500.
  */
 function directSendRefused(res: Response, error: unknown): boolean {
+  if (error instanceof GroupSendPermissionError ||
+      (error instanceof MessageMutationError && error.failureClass === 'group_send_forbidden')) {
+    res.status(error.status).json({ error: error.message, failureClass: error.failureClass });
+    return true;
+  }
   if (!(error instanceof WhatsAppSendError)) return false;
   const failureClass = classifyWhatsAppSendFailure(error);
   res.status(statusForSendFailure(failureClass)).json({ error: errorMessage(error), failureClass });
@@ -801,6 +809,27 @@ async function beginIdempotentSend(
   requestHash: () => string,
   replayBody: (reservation: SendReservation) => Record<string, unknown>
 ): Promise<IdempotentSend | null | 'answered'> {
+  // Refuse known forbidden groups before even preparing a durable send reservation.
+  // The client checks again at transport time, after media preparation or role changes.
+  if (
+    new Set([
+      '/messages/send',
+      '/messages/audio',
+      '/messages/media/send',
+      '/messages/poll',
+      '/messages/event',
+      '/messages/sticker',
+      '/messages/gif',
+      '/contacts/share',
+    ]).has(req.path)
+  ) {
+    const body = optionalObject(req.body);
+    const chatId = optionalString(body.conversationId ?? body.chatId);
+    if (chatId && stripAccountKey(chatId).endsWith('@g.us')) {
+      const permission = await client.getChatSendPermission(chatId);
+      if (!permission.canSend) throw new GroupSendPermissionError(permission);
+    }
+  }
   const { key, error } = readIdempotencyKey(req.headers, req.body);
   if (error) {
     res.status(400).json({ error, failureClass: 'invalid_request' });
@@ -2906,6 +2935,22 @@ export function createRouter(
       }
     })();
   });
+
+  // CONTRACT: http.whatsapp-connector.chats-send-permission.v1 - GET, 200 {chatId, isGroup, canSend, reason, announcementOnly, ownRole}
+  router.get(
+    '/chats/:chatId/send-permission',
+    auth,
+    (req: AuthenticatedRequest, res: Response): void => {
+      void (async () => {
+        try {
+          if (rejectWhenDisconnected(client, res)) return;
+          res.json(await client.getChatSendPermission(req.params.chatId));
+        } catch (e) {
+          mutationErrorResponse(res, e, 'read sending permission');
+        }
+      })();
+    }
+  );
 
   // Download a chat/contact's profile picture as base64 (mirrors telegram-connector shape).
   // CONTRACT: http.whatsapp-connector.chat-photo.v1 — path and 200 {data, size, contentType}; 404 no photo, 504 lookup timeout, 502 download

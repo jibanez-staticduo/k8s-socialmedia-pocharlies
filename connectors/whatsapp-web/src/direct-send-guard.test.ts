@@ -365,6 +365,7 @@ test('file and sticker/GIF: a first contact is refused before the file is fetche
 
 test('groups never go through the 1:1 guard', async () => {
   const { client, calls } = makeClient();
+  client.sock.groupMetadata = async (id: string) => ({ id, participants: [], announce: false });
   await client.sendPoll('120363000000000000@g.us', POLL);
   assert.deepEqual(calls.sent, ['120363000000000000@g.us']);
   assert.deepEqual(calls.history, []);

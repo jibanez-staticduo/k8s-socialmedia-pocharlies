@@ -26,6 +26,7 @@ test('RSVP relays only after claiming and remains accepted if local persistence 
     meJid: '10000@s.whatsapp.net',
     logger: { warn: () => {} },
     sock: {
+      groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
       relayMessage: async (_jid: string, content: any, options: any) => {
         order.push('relay');
         relayed = content;
@@ -133,6 +134,7 @@ function rsvpFixture(key: any, identity: Record<string, unknown>) {
     meJid: '10000@s.whatsapp.net',
     logger: { warn: () => {} },
     sock: {
+      groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
       relayMessage: async (_jid: string, content: any) => {
         order.push('relay');
         holder.relayed = content;
@@ -181,6 +183,7 @@ test('unresolvable own or creator identity raises a typed 409 before the send to
       { id: 'event', remoteJid: '123@g.us', participant: '20000@lid' },
       {
         sock: {
+          groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
           relayMessage: mustNotRelay,
           signalRepository: {
             lidMapping: {
@@ -203,6 +206,7 @@ test('unresolvable own or creator identity raises a typed 409 before the send to
       {
         meJid: '10000@lid',
         sock: {
+          groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
           relayMessage: mustNotRelay,
           signalRepository: { lidMapping: { getPNForLID: async () => null } },
         },
@@ -217,6 +221,7 @@ test('unresolvable own or creator identity raises a typed 409 before the send to
       { id: 'event', remoteJid: '123@g.us', participant: '20000@lid' },
       {
         sock: {
+          groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
           relayMessage: mustNotRelay,
           signalRepository: { lidMapping: { getPNForLID: async () => 'not-a-phone@lid' } },
         },
@@ -240,6 +245,7 @@ test('RSVP resolves LID identities to phone numbers before encrypting the respon
       {
         meJid: '10000:1@lid',
         sock: {
+          groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
           relayMessage: async (_jid: string, content: any, options: any) => {
             fixture.order.push('relay');
             fixture.holder.relayed = content;

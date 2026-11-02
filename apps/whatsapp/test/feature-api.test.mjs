@@ -1175,6 +1175,7 @@ test('normal send routes group messages to the group JID and permits an empty ne
   db.conversations[emptyId] = { id: emptyId, account: 'personal', wa_chat_id: emptyId, is_group: false, name: '+123456789' };
   const upstream = [];
   const { request } = await fixture(t, { db, fetchImpl: async (url, options) => {
+    if (url.endsWith('/send-permission')) return Response.json({isGroup:true,canSend:true,reason:'allowed',announcementOnly:false,ownRole:'member'});
     upstream.push({ url, body: JSON.parse(options.body) });
     return Response.json({ messageId: 'provider-confirmed' });
   } });

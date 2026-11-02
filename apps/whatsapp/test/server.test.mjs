@@ -67,6 +67,27 @@ test('health is public; all UI/API require basic authentication', async t => {
   assert.equal((await request('/', null, { authorization: '' })).status, 401);
   assert.deepEqual((await (await request('/api/accounts')).json()).accounts, [{ id: 'personal', label: 'personal' }]);
 });
+test('group send permission scopes reads and blocks web sends for members while admins can send', async t => {
+  let allowed = false;
+  const calls = [];
+  const db = {query:async () => ({rows:[{id:'120363000000000000@g.us',wa_chat_id:'120363000000000000@g.us',is_group:true}]})};
+  const {request} = await fixture(t,{db,fetchImpl:async (url,options) => {
+    calls.push({url,method:options.method});
+    if(url.endsWith('/send-permission')) return Response.json({chatId:'120363000000000000@g.us',isGroup:true,canSend:allowed,reason:allowed?'allowed':'admins_only',announcementOnly:true,ownRole:allowed?'admin':'member'});
+    if(url.endsWith('/messages/send')) return Response.json({messageId:'sent'});
+    throw Error('Unexpected route');
+  }});
+  const q='?account=personal&chat=120363000000000000%40g.us';
+  assert.equal((await request('/api/chat-send-permission'+q,null,{authorization:''})).status,401);
+  const permission=await(await request('/api/chat-send-permission'+q)).json();
+  assert.equal(permission.canSend,false);assert.equal(permission.isAdmin,false);
+  const body={account:'personal',chat:'120363000000000000@g.us',text:'blocked',sendToken:'11111111-1111-4111-8111-111111111111'};
+  assert.equal((await request('/api/send',body)).status,403);
+  assert.equal(calls.filter(x=>x.url.endsWith('/messages/send')).length,0);
+  allowed=true;
+  assert.equal((await request('/api/send',body)).status,200);
+  assert.equal(calls.filter(x=>x.url.endsWith('/messages/send')).length,1);
+});
 test('UI modules are served with a browser executable MIME type and require authentication', async t => {
   const { request } = await fixture(t);
   const response = await request('/message-render.mjs');

@@ -79,7 +79,7 @@ let pinnedUI = null;
 let liveUpdates = null;
 const liveReady = import('./live-updates.mjs').then(({createLiveUpdates}) => {
   liveUpdates = createLiveUpdates({onHint: hint => featureUI?.reactionHint?.(hint), refresh: async ({hidden}) => {
-    await Promise.all([loadChats({background: true}), hidden ? null : loadMessages(), hidden ? null : pinnedUI?.refresh()]);
+    await Promise.all([loadChats({background: true}), hidden ? null : loadMessages(), hidden ? null : pinnedUI?.refresh(), hidden ? null : refreshSendPermission()]);
   }});
 });
 const state = {account: '', chat: '', chats: [], messages: [], historyMode: false, historyCursor: null, historyInitialized: false, loadingOlder: false, chatFilter: 'all', chatSearch: '', chatRequestToken: 0, messageRequestToken: 0, selectedChat: null, sending: false, version: 0, busy: false, suggesting: false, signature: '', drafts: new Map(), outgoing: new Map(), pollSelections: new Map(), pollSubmitted: new Map(), pollDirty: new Set(), pollAttempts: new Map(), pollBusy: new Set(), recorder: null, stream: null, blob: null, recordingUrl: '', recordingToken: 0, recordingSendToken: null};
@@ -196,7 +196,12 @@ const getInflight = new Map();
 // comparten una petición; las siguientes siguen revalidando (criterio igual que
 // la coalescencia de /api/chats en la PR #302).
 function api(path, data, onEvent, requestSignal) {
-  if (data || onEvent || requestSignal) return apiOnce(path, data, onEvent, requestSignal);
+  if (data) return (async () => {
+    if (['/api/send', '/api/upload', '/api/messages/reply', '/api/messages/compose'].includes(path)) await requireSendPermission(data.account, data.chat);
+    if (path === '/api/ai/chat' && data.allowSend !== false) data = {...data, allowSend: state.sending && await refreshSendPermission({account: data.account, chat: data.chat, version: state.version})};
+    return apiOnce(path, data, onEvent, requestSignal);
+  })();
+  if (onEvent || requestSignal) return apiOnce(path, data, onEvent, requestSignal);
   const running = getInflight.get(path);
   if (running) return running;
   const run = apiOnce(path).finally(() => getInflight.delete(path));
@@ -237,9 +242,55 @@ async function apiOnce(path, data, onEvent, requestSignal) {
   return result;
 }
 function query(path, extra = {}) { return `${path}?${new URLSearchParams({account: state.account, ...extra})}`; }
-function context() { return {account: state.account, chat: state.chat, version: state.version}; }
+function context() { return {account: state.account, chat: state.chat, version: state.version, allowSend: canSendToChat()}; }
 function current(ctx) { return ctx.version === state.version && ctx.account === state.account && ctx.chat === state.chat; }
-function updateControls() { const disabled = !state.account || !state.chat || !state.sending; for (const id of ['message', 'attach', 'record', 'send']) $(id).disabled = disabled; const emoji = $('feature-emoji'); if (emoji) emoji.disabled = disabled; const suggest = $('suggest'); suggest.disabled = !state.account || !state.chat || state.suggesting || state.busy; suggest.setAttribute('aria-busy', String(state.suggesting)); suggest.classList.toggle('is-busy', state.suggesting); $('record').disabled ||= state.busy || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder; $('sending-notice').hidden = state.sending; }
+let sendPermission = null;
+let permissionRequest = 0;
+const permissionNotice = node('div', 'notice');
+permissionNotice.id = 'chat-send-permission-notice';
+permissionNotice.setAttribute('role', 'status');
+permissionNotice.hidden = true;
+$('composer').before(permissionNotice);
+function isGroupChat(chat = state.chat) { return chat?.endsWith('@g.us') || (chat === state.chat && state.selectedChat?.isGroup === true); }
+function canSendToChat() { return state.sending && (!isGroupChat() || (sendPermission?.account === state.account && sendPermission?.chat === state.chat && sendPermission.canSend === true)); }
+function permissionLabel(permission) {
+  return permission?.reason === 'admins_only' ? 'Solo los administradores pueden enviar mensajes a este grupo.' : 'No se pudo verificar el permiso de envío a este grupo. Se volverá a comprobar automáticamente.';
+}
+async function refreshSendPermission(ctx = context()) {
+  if (!ctx.account || !ctx.chat) return false;
+  if (!isGroupChat(ctx.chat)) return true;
+  const request = ++permissionRequest;
+  let result;
+  try { result = await apiOnce(`/api/chat-send-permission?${new URLSearchParams({account: ctx.account, chat: ctx.chat})}`, undefined, undefined, AbortSignal.timeout(10000)); }
+  catch { result = {canSend: false, reason: 'metadata_unavailable'}; }
+  if (current(ctx) && request === permissionRequest) {
+    sendPermission = {...result, account: ctx.account, chat: ctx.chat};
+    if (result.canSend !== true) {
+      if (result.reason === 'admins_only') {
+        // A later role change must not revive a failed or queued send.
+        const key = outgoingKey(ctx.account, ctx.chat);
+        state.outgoing.set(key, outgoingFor(ctx.account, ctx.chat).filter(item => item.state === 'confirmed' || item.state === 'sending'));
+        persistOutbox();
+      }
+      cancelRecording(); cameraController?.close(); cancelAttachment();
+      state.signature = ''; renderMessages();
+    }
+    updateControls(); updatePollControls(); assistant?.select(context());
+  }
+  return result.canSend === true;
+}
+async function requireSendPermission(account, chat) {
+  const ctx = {account, chat, version: state.version};
+  if (!state.sending || !(await refreshSendPermission(ctx))) {
+    const failure = new Error(permissionLabel(sendPermission));
+    failure.status = 403; failure.code = 'group_send_forbidden';
+    throw failure;
+  }
+}
+setInterval(() => { if (!document.hidden && state.chat) void refreshSendPermission(); }, 15000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshSendPermission(); });
+window.addEventListener('focus', () => { void refreshSendPermission(); });
+function updateControls() { const disabled = !state.account || !state.chat || !canSendToChat(); for (const id of ['message', 'attach', 'record', 'send']) $(id).disabled = disabled; const emoji = $('feature-emoji'); if (emoji) emoji.disabled = disabled; const suggest = $('suggest'); suggest.disabled = disabled || state.suggesting || state.busy; suggest.setAttribute('aria-busy', String(state.suggesting)); suggest.classList.toggle('is-busy', state.suggesting); $('record').disabled ||= state.busy || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder; $('sending-notice').hidden = state.sending; permissionNotice.hidden = !state.chat || !isGroupChat() || canSendToChat(); permissionNotice.textContent = sendPermission ? permissionLabel(sendPermission) : 'Comprobando permisos de envío al grupo...'; }
 // QA #108: data-theme también en <html> (la scrollbar y los controles nativos se pintan por el
 // root; body{color-scheme} no llega ahí) y el meta theme-color sigue al tema (en móvil claro la
 // barra del navegador salía oscura sobre una app beige).
@@ -582,12 +633,12 @@ function updatePollControls() {
       const active = selected.has(Number(option.dataset.pollOptionIndex));
       option.classList.toggle('is-selected', active);
       option.setAttribute('aria-pressed', String(active));
-      option.disabled = busy;
+      option.disabled = busy || !state.sending;
     }
     const submit = bubble.querySelector('.message-poll-submit');
     const changed = selected.size !== recorded.size || [...selected].some(index => !recorded.has(index));
     if (submit) {
-      submit.disabled = busy || !changed;
+      submit.disabled = busy || !changed || !state.sending;
       submit.textContent = busy ? 'Enviando…' : !selected.size && recorded.size ? 'Retirar voto' : recorded.size ? 'Cambiar voto' : 'Votar';
     }
   }
@@ -698,7 +749,7 @@ $('messages').addEventListener('click', async event => {
   const message = state.messages.find(item => String(item.id) === bubble?.dataset.messageId);
   if (!message || message.metadata?.kind !== 'poll' || message.metadata?.results?.available !== true) return;
   const key = pollKey(message);
-  if (state.pollBusy.has(key)) return;
+  if (state.pollBusy.has(key) || !state.sending) return;
   const selected = selectedPollOptions(message);
   if (option) {
     const index = Number(option.dataset.pollOptionIndex);
@@ -864,7 +915,7 @@ function saveDraft() {
 }
 function setAgentContext(chat = null) { $('ai-panel-subtitle').textContent = chat ? (chat.name || chat.id) : 'Selecciona un chat para consultar'; }
 function applyDraft(text, ctx) {
-  if (!current(ctx)) return false;
+  if (!current(ctx) || !canSendToChat()) return false;
   const draft = draftTools?.normalizeDraftText(text) || text || '';
   const composer = $('message');
   composer.value = composer.value.trim() && draft ? `${composer.value}\n\n${draft}` : draft;
@@ -873,7 +924,7 @@ function applyDraft(text, ctx) {
   return true;
 }
 async function proposeMessage() {
-  if (state.suggesting || !state.account || !state.chat) return;
+  if (state.suggesting || !state.account || !state.chat || !canSendToChat()) return;
   const ctx = context();
   state.suggesting = true;
   error();
@@ -910,7 +961,7 @@ function closeMobileChat() {
   try { localStorage.removeItem(`wa:lastChat:${state.account}`); } catch {}
 }
 function selectChat(chat, {fromHistory = false, focusComposer = false} = {}) {
-  messageRenderer?.closeMediaViewer?.(); saveDraft(); cancelRecording(); cameraController?.close(); cancelAttachment(); state.selectedChat = chat; state.chat = chat.id; state.historyMode = false; historyNotice.hidden = true; state.version++; resetMessageHistory(); state.signature = ''; $('message').value = state.drafts.get(`${state.account}:${state.chat}`) || ''; resizeMessageInput(); $('chat-title').textContent = chat.name || chat.id;
+  messageRenderer?.closeMediaViewer?.(); saveDraft(); cancelRecording(); cameraController?.close(); cancelAttachment(); state.selectedChat = chat; state.chat = chat.id; sendPermission = null; permissionRequest++; state.historyMode = false; historyNotice.hidden = true; state.version++; resetMessageHistory(); state.signature = ''; $('message').value = state.drafts.get(`${state.account}:${state.chat}`) || ''; resizeMessageInput(); $('chat-title').textContent = chat.name || chat.id;
   // UX #2.4: sin dato real de estado no hay subtítulo; «Contacto» fijo no lo
   // tiene nadie en WhatsApp. Los grupos conservan «Grupo» (es verificable).
   $('chat-subtitle').textContent = chat.isGroup === true ? 'Grupo' : '';
@@ -925,6 +976,7 @@ function selectChat(chat, {fromHistory = false, focusComposer = false} = {}) {
   // QA #75: con Enter en la fila el foco se quedaba en la fila; el teclado
   // esperaba un tab más para poder escribir.
   if (focusComposer) $('message').focus();
+  void refreshSendPermission();
   return loadMessages();
 }
 window.addEventListener('popstate', event => {
@@ -981,7 +1033,7 @@ async function switchAccount(accountId) {
   // carga en curso (loadChats background + state.chatLoading).
   liveUpdates?.start(accountId);
   if (mobileChatEntry()) history.replaceState({...history.state, socialMediaChat: false}, '');
-  state.chat = ''; state.historyMode = false; historyNotice.hidden = true; state.selectedChat = null; state.version++; resetMessageHistory(); state.chats = []; state.signature = '';
+  state.chat = ''; sendPermission = null; permissionRequest++; state.historyMode = false; historyNotice.hidden = true; state.selectedChat = null; state.version++; resetMessageHistory(); state.chats = []; state.signature = '';
   $('message').value = ''; resizeMessageInput(); $('chat-title').textContent = 'SocialMedia'; $('chat-subtitle').textContent = 'Selecciona un chat para empezar'; $('chat-subtitle').hidden = false; setConversationAvatar(); setAgentContext();
   $('messages').replaceChildren(node('div', 'welcome', 'Selecciona una conversación de esta cuenta.'));
   assistant?.select(context());
@@ -1002,6 +1054,7 @@ async function sendOptimistic(item, path, payload) {
     // optimista mentía («Entrega no confirmada») y el aviso de resultado incierto
     // era falso. Fuera la burbuja y el texto vuelve al composer (sin adjuntos: esos
     // conservan el flujo failed con «Adjunta de nuevo»).
+    if (err.code === 'group_send_forbidden' || (current(item.ctx) && sendPermission?.reason === 'admins_only')) { state.outgoing.set(outgoingKey(item.account, item.chat), outgoingFor(item.account, item.chat).filter(entry => entry !== item)); persistOutbox(); if (current(item.ctx)) { error(err.message); state.signature = ''; renderMessages(); } return false; }
     if (err.status >= 400 && err.status < 500 && err.status !== 401 && err.outcomeUncertain !== true && !item.file && !item.fileName) {
       state.outgoing.set(outgoingKey(item.account, item.chat), outgoingFor(item.account, item.chat).filter(entry => entry !== item));
       persistOutbox();
@@ -1039,7 +1092,7 @@ async function sendOptimistic(item, path, payload) {
 $('composer').onsubmit = event => {
   event.preventDefault();
   const text = $('message').value.trim();
-  if ((!text && !pendingFiles.length) || !state.sending || !state.chat) return;
+  if ((!text && !pendingFiles.length) || !canSendToChat() || !state.chat) return;
   if (state.historyMode) { state.historyMode = false; resetMessageHistory(); void loadMessages(); }
   const featurePayload = featureUI?.getSendPayload?.() || {};
   const ctx = context();
@@ -1167,7 +1220,7 @@ function stageAttachment(file, viewOnce = false) {
   return stageSelectedFiles([file], viewOnce);
 }
 function stageSelectedFiles(files, viewOnce = false) {
-  if (!state.chat || !state.sending || !attachmentTools || !files.length) return false;
+  if (!state.chat || !canSendToChat() || !attachmentTools || !files.length) return false;
   const rejected = [];
   for (const file of files) {
     const problem = attachmentTools.attachmentError(file);
@@ -1187,7 +1240,7 @@ $('attachment').multiple = true;
 $('attachment').accept = '';
 $('attachment').onchange = () => { const files = [...$('attachment').files]; $('attachment').value = ''; stageSelectedFiles(files); };
 document.addEventListener('paste', event => {
-  if (!attachmentTools || !state.chat || !state.sending) return;
+  if (!attachmentTools || !state.chat || !canSendToChat()) return;
   const target = event.target;
   if (target !== $('message') && (target?.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target?.tagName))) return;
   const files = attachmentTools.filesFromClipboard(event.clipboardData);
@@ -1198,7 +1251,7 @@ document.addEventListener('paste', event => {
 const dropZone = document.querySelector('.conversation');
 // QA #85 (menor): el drop funcionaba pero no había ninguna señal visual mientras arrastrabas.
 dropZone?.addEventListener('dragover', event => {
-  if (state.chat && state.sending && [...(event.dataTransfer?.types || [])].includes('Files')) {
+  if (state.chat && canSendToChat() && [...(event.dataTransfer?.types || [])].includes('Files')) {
     event.preventDefault();
     dropZone.classList.add('is-over');
   }
@@ -1206,7 +1259,7 @@ dropZone?.addEventListener('dragover', event => {
 dropZone?.addEventListener('dragleave', () => dropZone.classList.remove('is-over'));
 dropZone?.addEventListener('drop', event => {
   dropZone.classList.remove('is-over');
-  if (!state.chat || !state.sending) return;
+  if (!state.chat || !canSendToChat()) return;
   const files = [...(event.dataTransfer?.files || [])];
   if (!files.length) return;
   event.preventDefault();
@@ -1217,7 +1270,7 @@ function stopRecordingTracks(stream) { if (messageRenderer?.stopMediaTracks) mes
 function clearRecordingState() { state.stream = null; state.recorder = null; state.blob = null; state.recordingSendToken = null; if (state.recordingUrl) URL.revokeObjectURL(state.recordingUrl); state.recordingUrl = ''; $('recording-preview').removeAttribute('src'); $('recording-area').hidden = true; $('recording-preview').hidden = true; }
 function cancelRecording() { state.recordingToken++; const recorder = state.recorder; if (recorder && recorder.state !== 'inactive') { try { recorder.stop(); } catch {} } stopRecordingTracks(state.stream); clearRecordingState(); }
 $('record').onclick = async () => {
-  if (state.busy || !state.sending || !state.chat) return;
+  if (state.busy || !canSendToChat() || !state.chat) return;
   cancelRecording();
   const token = state.recordingToken;
   const ctx = context();
@@ -1260,10 +1313,10 @@ $('record').onclick = async () => {
     }
   }
 };
-$('recording-stop').onclick = () => { if (state.recorder?.state === 'recording') state.recorder.stop(); }; $('recording-cancel').onclick = cancelRecording; $('recording-send').onclick = async () => { if (!state.blob || state.busy || !state.sending) return; const ctx = context(); const blob = state.blob; const token = state.recordingToken; state.recordingSendToken ||= crypto.randomUUID(); try { const data = await base64(blob); if (!current(ctx) || token !== state.recordingToken) return; await sendPayload('/api/upload', {name:`nota-de-voz.${blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm'}`,mimeType:blob.type,data,voice:true,sendToken:state.recordingSendToken}, cancelRecording); } catch (err) { if (current(ctx)) error(err.message); } };
+$('recording-stop').onclick = () => { if (state.recorder?.state === 'recording') state.recorder.stop(); }; $('recording-cancel').onclick = cancelRecording; $('recording-send').onclick = async () => { if (!state.blob || state.busy || !canSendToChat()) return; const ctx = context(); const blob = state.blob; const token = state.recordingToken; state.recordingSendToken ||= crypto.randomUUID(); try { const data = await base64(blob); if (!current(ctx) || token !== state.recordingToken) return; await sendPayload('/api/upload', {name:`nota-de-voz.${blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm'}`,mimeType:blob.type,data,voice:true,sendToken:state.recordingSendToken}, cancelRecording); } catch (err) { if (current(ctx)) error(err.message); } };
 function toggleAI(open) { $('ai-panel').hidden = !open; $('ai-toggle').setAttribute('aria-expanded', String(open)); if (open) closeRailPanels(['ai']); assistant?.setOpen(open); if (!open) $('ai-toggle').focus(); }
 $('ai-toggle').onclick = () => toggleAI($('ai-panel').hidden); $('ai-close').onclick = () => toggleAI(false); document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('ai-panel').hidden) toggleAI(false); });
-const featureReady = Promise.all([historyReady, mediaReady, photoEditorReady]).then(() => import('./features-ui.mjs')).then(({installFeatureUI}) => { featureUI = installFeatureUI({state, api, query, renderChats, loadChats, loadMessages, showHistoricalMessage, selectChat, getMessages: () => state.messages, getChats: () => state.chats, showError: error, isMessagePinned: id => pinnedUI?.has(id) === true, onPinsChange: () => pinnedUI?.refresh({force: true}), openCamera: () => state.sending ? cameraController?.open() : error('El envío está desactivado.'), openStickerEditor: (file, onApply) => photoEditor?.open(file, onApply, {mode: 'sticker'}), stageFiles: stageSelectedFiles, onOpen: () => closeRailPanels(['features', 'settings'])}); return featureUI; }).catch(err => { error(`No se pudo cargar la interfaz de funciones: ${err.message}`); return null; });
+const featureReady = Promise.all([historyReady, mediaReady, photoEditorReady]).then(() => import('./features-ui.mjs')).then(({installFeatureUI}) => { featureUI = installFeatureUI({state, api, query, renderChats, loadChats, loadMessages, showHistoricalMessage, selectChat, getMessages: () => state.messages, getChats: () => state.chats, showError: error, isMessagePinned: id => pinnedUI?.has(id) === true, onPinsChange: () => pinnedUI?.refresh({force: true}), openCamera: () => canSendToChat() ? cameraController?.open() : error('El envío está desactivado.'), openStickerEditor: (file, onApply) => photoEditor?.open(file, onApply, {mode: 'sticker'}), stageFiles: stageSelectedFiles, onOpen: () => closeRailPanels(['features', 'settings'])}); return featureUI; }).catch(err => { error(`No se pudo cargar la interfaz de funciones: ${err.message}`); return null; });
 const chatSelectionReady = featureReady.then(() => import('./chat-selection.mjs')).then(({installChatSelection}) => installChatSelection({
   getScope: () => JSON.stringify([state.account, state.version, featureUI?.isFeatureView?.()]),
   getAccount: () => state.account, getChats: () => state.chats, canModify: () => state.sending,

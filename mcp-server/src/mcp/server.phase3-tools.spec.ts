@@ -715,6 +715,10 @@ describe('polls and events', () => {
 
   it('sends an event and responds to one', async () => {
     const { run, connectorCall } = serverWith();
+    connectorCall.mockResolvedValueOnce({
+      chatId: '1203@g.us', isGroup: true, canSend: true, reason: 'allowed',
+      announcementOnly: false, ownRole: 'member',
+    });
     await run('social_send_event', {
       ...wa,
       target: '1203@g.us',
@@ -1483,6 +1487,15 @@ describe('social_send_sticker / social_send_gif', () => {
 
   it('sends a WhatsApp GIF with its caption, keyed apart from a sticker', async () => {
     await runWithRedisDouble(async server => {
+      server.connectorCall.mockImplementation(async (_url, method, path) => {
+        if (method === 'GET' && path === '/api/v1/chats/1203%40g.us/send-permission') {
+          return {
+            chatId: '1203@g.us', isGroup: true, canSend: true, reason: 'allowed',
+            announcementOnly: false, ownRole: 'member',
+          };
+        }
+        return { sent: true };
+      });
       await server.run('social_send_gif', {
         ...wa,
         target: '1203@g.us',
@@ -1496,7 +1509,7 @@ describe('social_send_sticker / social_send_gif', () => {
         fileUrl: 'https://cdn.example.com/hola.webp',
         idempotencyKey: 'same-key',
       });
-      const [gif, stk] = server.connectorCall.mock.calls;
+      const [gif, stk] = server.connectorCall.mock.calls.filter(([, method]) => method === 'POST');
       expect(gif.slice(0, 4)).toEqual([
         'http://wa-professional',
         'POST',

@@ -448,6 +448,7 @@ test('the poll and event routes keep the token, the option text and the typed lo
   const client = {
     isConnected: () => true,
     isIngestEnabled: () => true,
+    getChatSendPermission: async () => ({ canSend: true, reason: 'allowed' }),
     sendPoll: async (
       _chat: string,
       canonical: { name: string; options: string[]; selectableCount: number },
@@ -664,6 +665,7 @@ test('the client claims before relaying, pins the reserved id and survives a per
     const client = new BaileysClient('/tmp/structured-send-test', 'key');
     (client as any).ready = true;
     (client as any).sock = {
+      groupMetadata: async (id: string) => ({ id, participants: [], announce: false }),
       sendMessage: async (jid: string, message: unknown, options: { messageId?: string }) => {
         order.push('relayed');
         content.push({ jid, message, options });

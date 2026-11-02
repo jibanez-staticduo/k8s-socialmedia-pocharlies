@@ -88,6 +88,24 @@ contracts:
     generation/database/provider actions. A platform is paused without deleting
     existing source data or Hindsight documents. Database-wide policy must be
     consistent across workers on the same source database.'
+- id: http.whatsapp-connector.chats-send-permission.v1
+  kind: http-route
+  value: /chats/:chatId/send-permission
+  role: provider
+  files:
+  - connectors/whatsapp-web/src/api/controller.ts
+  - apps/whatsapp/server.mjs
+  - mcp-server/src/mcp/server.ts
+  status: active
+  note: >-
+    Authenticated GET /api/v1/chats/:chatId/send-permission returns fresh provider
+    group announcement status and the current account role. Message creation is
+    denied only for non-admin announcement-group members; admins and superadmins
+    remain allowed. Unknown metadata fails closed. Web exposes a scoped authenticated
+    /api/chat-send-permission read; MCP checks before proposal/idempotency mutations;
+    connector checks again before provider writes. Reads, reactions, poll votes and
+    event responses retain their independent provider semantics. No queued failed
+    message is automatically resumed when permissions change.
 - id: http.whatsapp-connector.history-recover.v1
   kind: http-route
   value: /api/messages/recover

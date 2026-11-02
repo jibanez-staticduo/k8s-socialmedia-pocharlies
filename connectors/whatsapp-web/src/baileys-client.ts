@@ -19,6 +19,11 @@ import {
   markNovedadesStatusDeleted,
 } from './novedades-store';
 import { SendAlreadyClaimedError } from './send-idempotency';
+import {
+  groupSendPermission,
+  GroupSendPermissionError,
+  type ChatSendPermission,
+} from './group-send-permission';
 /**
  * WhatsApp connector client backed by @whiskeysockets/baileys.
  *
@@ -567,6 +572,8 @@ export type WhatsAppSendFailureClass =
   | 'timeout'
   | 'missing_session'
   | 'group_metadata'
+  | 'group_send_forbidden'
+  | 'group_send_permission_unavailable'
   | 'disconnected'
   | 'account_restricted'
   | 'invalid_recipient'
@@ -712,6 +719,8 @@ export function classifyWhatsAppSendFailure(error: unknown): WhatsAppSendFailure
 
 /** HTTP status of a send failure class outside the controller (group errors). */
 function statusOfFailureClass(failureClass: WhatsAppSendFailureClass): number {
+  if (failureClass === 'group_send_forbidden') return 403;
+  if (failureClass === 'group_send_permission_unavailable') return 503;
   if (failureClass === 'timeout') return 504;
   if (failureClass === 'disconnected') return 503;
   return 500;
@@ -2330,7 +2339,11 @@ export class BaileysClient extends EventEmitter {
             }
             if (mapped === 'failed') {
               const failureClass: WhatsAppSendFailureClass =
-                ackErrorCode === '463' ? 'account_restricted' : 'unknown';
+                ackErrorCode === '463'
+                  ? 'account_restricted'
+                  : ackErrorCode === '403' && !!isJidGroup(u.key.remoteJid || '')
+                    ? 'group_send_forbidden'
+                    : 'unknown';
               this.resolveImmediateSendFailure(waMessageId, {
                 failureClass,
                 code: ackErrorCode,
@@ -3687,13 +3700,16 @@ export class BaileysClient extends EventEmitter {
 
   private async captureSendRecipients(
     sock: WASocket,
-    jid: string
+    jid: string,
+    metadata?: GroupMetadata
   ): Promise<ReceiptIdentity[] | null> {
     if (!this.ingest || !this.isGroupJid(jid)) return null;
     try {
       // Fetch immediately before sending. Cached or current membership on a later read
       // cannot describe who a historical message was sent to.
-      const meta = await this.race(sock.groupMetadata(jid), 10_000, 'Recipient snapshot timeout');
+      const meta =
+        metadata ||
+        (await this.race(sock.groupMetadata(jid), 10_000, 'Recipient snapshot timeout'));
       const own = (await this.ownIds()).map(receiptJid);
       if (!own.length || !Array.isArray(meta.participants)) return null;
       const participants = await Promise.all(
@@ -3711,14 +3727,42 @@ export class BaileysClient extends EventEmitter {
     sock: WASocket,
     jid: string,
     content: AnyMessageContent,
-    options?: Parameters<WASocket['sendMessage']>[2]
+    options?: Parameters<WASocket['sendMessage']>[2],
+    beforeSend?: () => Promise<void>,
+    timeoutMs?: number
   ): Promise<WAMessage | undefined> {
     const control = content as any;
-    const recipients =
-      control.edit || control.delete || control.react || control.pin
-        ? null
-        : await this.captureSendRecipients(sock, jid);
-    const sent = await sock.sendMessage(jid, content, options);
+    const createsMessage = !(
+      control.edit ||
+      control.delete ||
+      control.react ||
+      control.pin ||
+      control.disappearingMessagesInChat !== undefined
+    );
+    const metadata = createsMessage ? await this.guardGroupSend(jid) : undefined;
+    const recipients = !createsMessage
+      ? null
+      : await this.captureSendRecipients(sock, jid, metadata);
+    await beforeSend?.();
+    const transport = sock.sendMessage(jid, content, options);
+    const sent = await (
+      timeoutMs
+        ? this.race(transport, timeoutMs, `sendMessage timeout after ${timeoutMs}ms`)
+        : transport
+    ).catch((error: unknown) => {
+      const status = Number(
+        (error as { output?: { statusCode?: number }; data?: { statusCode?: number } })?.output
+          ?.statusCode ?? (error as { data?: { statusCode?: number } })?.data?.statusCode
+      );
+      if (createsMessage && this.isGroupJid(jid) && status === 403) {
+        throw new MessageMutationError(
+          'WhatsApp refused sending to this group',
+          403,
+          'group_send_forbidden'
+        );
+      }
+      throw error;
+    });
     if (sent?.key?.id && recipients !== null) {
       void recordRecipientSnapshot(this.normalizeJid(jid), sent.key.id, recipients).catch(error =>
         this.logger.warn(`Recipient snapshot persistence failed: ${error?.message || error}`)
@@ -3880,7 +3924,7 @@ export class BaileysClient extends EventEmitter {
       }
       return messageId || undefined;
     } catch (e: any) {
-      if (e instanceof SendAlreadyClaimedError) throw e;
+      if (e instanceof SendAlreadyClaimedError || e instanceof GroupSendPermissionError) throw e;
       const failureClass = classifyWhatsAppSendFailure(e);
       this.logger.warn(
         `WhatsApp send attempt failed failureClass=${failureClass} rawJid=${raw} normalizedJid=${normalized} attempt=1 elapsedMs=${Date.now() - started}${groupRepair?.groupSubject ? ` groupSubject="${groupRepair.groupSubject}"` : ''}: ${e?.message || e}`
@@ -3923,6 +3967,7 @@ export class BaileysClient extends EventEmitter {
           }
           return messageId || undefined;
         } catch (retryError: any) {
+          if (retryError instanceof GroupSendPermissionError) throw retryError;
           const retryFailureClass = classifyWhatsAppSendFailure(retryError);
           this.logger.error(
             `WhatsApp group send failed after repair failureClass=${retryFailureClass} rawJid=${raw} normalizedJid=${normalized} attempt=2 elapsedMs=${Date.now() - started}${repair?.groupSubject ? ` groupSubject="${repair.groupSubject}"` : ''}: ${retryError?.message || retryError}`
@@ -4134,7 +4179,6 @@ export class BaileysClient extends EventEmitter {
       };
 
     const ephemeralExpiration = await this.outgoingEphemeral(raw);
-    await options?.beforeSend?.();
     const sendOptions = withEphemeralExpiration(
       quoted || options?.messageId
         ? {
@@ -4144,7 +4188,13 @@ export class BaileysClient extends EventEmitter {
         : undefined,
       ephemeralExpiration
     );
-    const sent = await this.sendWithReceiptSnapshot(this.sock, raw, payload, sendOptions);
+    const sent = await this.sendWithReceiptSnapshot(
+      this.sock,
+      raw,
+      payload,
+      sendOptions,
+      options?.beforeSend
+    );
     if (sent?.key?.id) {
       if (await this.persistSentNovedades(sent, ownJid)) return sent.key.id;
       try {
@@ -4231,10 +4281,13 @@ export class BaileysClient extends EventEmitter {
       sendRequest?.messageId ? { messageId: sendRequest.messageId } : undefined,
       await this.outgoingEphemeral(raw)
     );
-    await sendRequest?.beforeSend?.();
-    const sent = sendOptions
-      ? await this.sendWithReceiptSnapshot(this.sock, raw, payload, sendOptions)
-      : await this.sendWithReceiptSnapshot(this.sock, raw, payload);
+    const sent = await this.sendWithReceiptSnapshot(
+      this.sock,
+      raw,
+      payload,
+      sendOptions,
+      sendRequest?.beforeSend
+    );
     const messageId = sent?.key?.id;
     if (sent?.key) {
       if (await this.persistSentNovedades(sent, ownJid)) return messageId || undefined;
@@ -4372,7 +4425,6 @@ export class BaileysClient extends EventEmitter {
     );
     const content = stickerGifContent(kind, file.bytes, file.contentType, request.caption);
     const ephemeralExpiration = await this.outgoingEphemeral(target.raw, target.canonicalId);
-    await options.beforeSend?.();
     const sendOptions = withEphemeralExpiration(
       quoted || options.messageId
         ? {
@@ -4382,7 +4434,13 @@ export class BaileysClient extends EventEmitter {
         : undefined,
       ephemeralExpiration
     );
-    const sent = await this.sendWithReceiptSnapshot(sock, target.raw, content, sendOptions);
+    const sent = await this.sendWithReceiptSnapshot(
+      sock,
+      target.raw,
+      content,
+      sendOptions,
+      options.beforeSend
+    );
     const messageId = sent?.key?.id;
     if (!sent || !messageId) throw new Error(`WhatsApp returned no message id for the ${kind}`);
     this.rememberKey(messageId, sent.key, target.raw);
@@ -4414,8 +4472,13 @@ export class BaileysClient extends EventEmitter {
       options.messageId ? { messageId: options.messageId } : undefined,
       await this.outgoingEphemeral(target.raw, target.canonicalId)
     );
-    await options.beforeSend?.();
-    const sent = await this.sendWithReceiptSnapshot(sock, target.raw, content, sendOptions);
+    const sent = await this.sendWithReceiptSnapshot(
+      sock,
+      target.raw,
+      content,
+      sendOptions,
+      options.beforeSend
+    );
     const messageId = sent?.key?.id;
     if (!sent || !messageId) throw new Error('WhatsApp returned no message id for the contact');
     this.rememberKey(messageId, sent.key, target.raw);
@@ -4888,12 +4951,12 @@ export class BaileysClient extends EventEmitter {
       options.messageId ? { messageId: options.messageId } : undefined,
       await this.outgoingEphemeral(target.raw, target.canonicalId)
     );
-    await options.beforeSend?.();
     const sent = await this.sendWithReceiptSnapshot(
       sock,
       target.raw,
       buildPollContent(poll),
-      sendOptions
+      sendOptions,
+      options.beforeSend
     );
     return this.afterStructuredSend(sent, target, 'Poll', options.actor);
   }
@@ -4910,12 +4973,12 @@ export class BaileysClient extends EventEmitter {
       options.messageId ? { messageId: options.messageId } : undefined,
       await this.outgoingEphemeral(target.raw, target.canonicalId)
     );
-    await options.beforeSend?.();
     const sent = await this.sendWithReceiptSnapshot(
       sock,
       target.raw,
       buildEventContent(event),
-      sendOptions
+      sendOptions,
+      options.beforeSend
     );
     return this.afterStructuredSend(sent, target, 'Event', options.actor);
   }
@@ -6229,6 +6292,50 @@ export class BaileysClient extends EventEmitter {
     };
   }
 
+  /** Reads provider metadata on every call, including each retry after a role change. */
+  async getChatSendPermission(chatId: string): Promise<ChatSendPermission> {
+    return (await this.readChatSendPermission(chatId)).permission;
+  }
+
+  private async readChatSendPermission(chatId: string): Promise<{
+    permission: ChatSendPermission;
+    metadata?: GroupMetadata;
+  }> {
+    const raw = this.toRawJid(chatId);
+    const normalized = this.normalizeJid(raw);
+    if (!this.isGroupJid(raw))
+      return {
+        permission: {
+          chatId: normalized,
+          isGroup: false,
+          canSend: true,
+          reason: 'allowed',
+          announcementOnly: false,
+          ownRole: null,
+        },
+      };
+    try {
+      const meta = await this.race(
+        this.fetchGroupMetadata(raw, true),
+        10_000,
+        'Group sending permission timeout'
+      );
+      return {
+        permission: groupSendPermission(normalized, meta, await this.ownIds()),
+        metadata: meta,
+      };
+    } catch {
+      return { permission: groupSendPermission(normalized, null, []) };
+    }
+  }
+
+  private async guardGroupSend(raw: string): Promise<GroupMetadata | undefined> {
+    if (!this.isGroupJid(raw)) return;
+    const { permission, metadata } = await this.readChatSendPermission(raw);
+    if (!permission.canSend) throw new GroupSendPermissionError(permission);
+    return metadata;
+  }
+
   private async forkStartChat(phone: string): Promise<{ id: string; name: string; phone: string }> {
     if (!this.sock || !this.isConnected()) throw new Error('Client not connected');
     const normalized = normalizePhoneForWhatsApp(phone);
@@ -6373,15 +6480,13 @@ export class BaileysClient extends EventEmitter {
 
   /** Our own ids (PN and LID), to find this account among a group's participants. */
   private async ownIds(): Promise<string[]> {
-    const user = this.sock?.user as { id?: string; lid?: string } | undefined;
-    const pn = user?.id ? jidNormalizedUser(user.id) : null;
-    let lid = user?.lid ? jidNormalizedUser(user.lid) : null;
-    if (!lid && pn) {
-      lid = await Promise.resolve(this.sock?.signalRepository?.lidMapping?.getLIDForPN?.(pn))
-        .then(found => (found ? jidNormalizedUser(found) : null))
-        .catch(() => null);
-    }
-    return [pn, lid].filter((id): id is string => !!id);
+    const user = this.sock?.user;
+    const authMe = this.sock?.authState?.creds?.me;
+    const ids = [user?.id, user?.lid, authMe?.id, authMe?.lid, this.meJid]
+      .filter((id): id is string => !!id)
+      .map(jidNormalizedUser);
+    const aliases = await Promise.all([...new Set(ids)].map(id => this.jidAliases(id)));
+    return [...new Set(aliases.flat())];
   }
 
   /** The other id (PN ↔ LID) Baileys knows for a user jid, if any. */
@@ -9584,21 +9689,14 @@ export class BaileysClient extends EventEmitter {
     if (options?.quoted) sendOpts.quoted = options.quoted;
     if (options?.messageId) sendOpts.messageId = options.messageId;
     if (options?.ephemeralExpiration) sendOpts.ephemeralExpiration = options.ephemeralExpiration;
-    await options?.beforeSend?.();
-    // The timeout covers only transport. Recipient metadata cannot turn an
-    // accepted provider message into a retry (and a second group message).
-    const recipients = await this.captureSendRecipients(this.sock, rawJid);
-    const sent = await this.race(
-      this.sock.sendMessage(rawJid, { text: content }, sendOpts),
-      timeoutMs,
-      `sendMessage timeout after ${timeoutMs}ms`
+    return this.sendWithReceiptSnapshot(
+      this.sock,
+      rawJid,
+      { text: content },
+      sendOpts,
+      options?.beforeSend,
+      timeoutMs
     );
-    if (sent?.key?.id && recipients !== null)
-      void recordRecipientSnapshot(this.normalizeJid(rawJid), sent.key.id, recipients).catch(
-        error =>
-          this.logger.warn(`Recipient snapshot persistence failed: ${error?.message || error}`)
-      );
-    return sent;
   }
 
   private async readDirectPrivacyTokenState(
@@ -9919,8 +10017,13 @@ export class BaileysClient extends EventEmitter {
       values: input.values,
       ...(input.selectableCount === undefined ? {} : { selectableCount: input.selectableCount }),
     });
-    await beforeSend();
-    const sent = await this.sendWithReceiptSnapshot(this.sock, raw, content, sendOptions);
+    const sent = await this.sendWithReceiptSnapshot(
+      this.sock,
+      raw,
+      content,
+      sendOptions,
+      beforeSend
+    );
     const relayedId = sent?.key?.id;
     if (!relayedId || relayedId !== messageId)
       throw new StructuredSendError(
@@ -9958,8 +10061,13 @@ export class BaileysClient extends EventEmitter {
         ? {}
         : { extraGuestsAllowed: input.extraGuestsAllowed }),
     });
-    await beforeSend();
-    const sent = await this.sendWithReceiptSnapshot(this.sock, raw, content, sendOptions);
+    const sent = await this.sendWithReceiptSnapshot(
+      this.sock,
+      raw,
+      content,
+      sendOptions,
+      beforeSend
+    );
     const relayedId = sent?.key?.id;
     if (!relayedId || relayedId !== messageId)
       throw new StructuredSendError(
