@@ -1,3 +1,4 @@
+import { GroupMetadataCache } from './group-metadata-cache';
 import { readContactBlocked } from './contact-block';
 import { directReceiptStatus } from './receipt-status';
 import { chatPinState } from './chat-pin-state';
@@ -1712,7 +1713,8 @@ export class BaileysClient extends EventEmitter {
     string,
     { status: string; lastSeen?: number; participantId?: string; observedAt: number }
   >();
-  private groupMetaCache = new Map<string, GroupMetadata>(); // by raw JID
+  private groupMetaCache = new Map<string, GroupMetadata>(); // names/history only
+  private groupMetadataReads = new GroupMetadataCache<GroupMetadata>();
   /**
    * Private invites WhatsApp handed back with a refused add (403), by
    * `<raw group>|<participant jid>` (every alias of the person): what POST
@@ -1853,7 +1855,7 @@ export class BaileysClient extends EventEmitter {
         msgRetryCounterCache: this.msgRetryCounterCache,
         userDevicesCache: this.userDevicesCache,
         placeholderResendCache: this.placeholderResendCache,
-        cachedGroupMetadata: async (jid: string) => this.groupMetaCache.get(this.toRawJid(jid)),
+        cachedGroupMetadata: async (jid: string) => this.fetchGroupMetadata(this.toRawJid(jid)),
         getMessage: key => this.getMessageForRetry(key),
       });
 
@@ -2028,6 +2030,19 @@ export class BaileysClient extends EventEmitter {
 
         this.scheduleReconnect(reason);
       }
+    });
+
+    // Permission cache invalidation applies to pairing-only accounts as well.
+    sock.ev.on('group-participants.update', event => {
+      if (this.sock === sock) this.invalidateGroupMetadata(event.id);
+    });
+    sock.ev.on('groups.update', updates => {
+      if (this.sock !== sock) return;
+      for (const update of updates) if (update.id) this.invalidateGroupMetadata(update.id);
+    });
+    sock.ev.on('groups.upsert', groups => {
+      if (this.sock !== sock) return;
+      for (const metadata of groups) if (metadata.id) this.cacheGroupMetadata(metadata);
     });
 
     // SC-1225: pairing-only sockets stop here — no message/history/chat
@@ -2382,6 +2397,7 @@ export class BaileysClient extends EventEmitter {
     });
 
     sock.ev.on('group-participants.update', evt => {
+      if (this.sock !== sock) return;
       const { id, participants, action } = evt;
       const norm = this.normalizeJid(id);
       const updateType =
@@ -2400,7 +2416,6 @@ export class BaileysClient extends EventEmitter {
           ...(evt.authorPn === undefined ? {} : { authorPn: evt.authorPn }),
         },
       });
-      this.groupMetaCache.delete(id);
       // Added to a group that already existed: WhatsApp sends no groups.upsert
       // for that, only this "add" naming us.
       if (action === 'add') void this.recordGroupJoined(id, participants);
@@ -2409,17 +2424,17 @@ export class BaileysClient extends EventEmitter {
     // A group created (by us or with us in it): its conversation row, so it
     // is listed before its first message. A new subject: on the canonical row.
     sock.ev.on('groups.upsert', groups => {
+      if (this.sock !== sock) return;
       for (const meta of groups) {
         if (!meta?.id) continue;
-        this.cacheGroupMetadata(meta);
         void recordInboundGroup('upsert', meta);
       }
     });
 
     sock.ev.on('groups.update', updates => {
+      if (this.sock !== sock) return;
       for (const update of updates) {
         if (!update?.id) continue;
-        this.groupMetaCache.delete(update.id);
         const chat = this.chatStore.get(this.normalizeJid(update.id));
         if (chat && update.subject) chat.name = update.subject;
         void recordInboundGroup('update', update);
@@ -3862,24 +3877,9 @@ export class BaileysClient extends EventEmitter {
     const raw = this.toRawJid(target);
     const normalized = this.normalizeJid(raw);
     const isGroup = this.isGroupJid(raw);
-    let groupRepair: GroupSessionRefreshResult | undefined;
-
-    if (isGroup) {
-      groupRepair = await this.refreshGroupSession(raw, {
-        reason: 'send-preflight',
-        warmSessions: process.env.WA_GROUP_SEND_PREFLIGHT_SESSIONS !== 'false',
-        forceSessions: process.env.WA_GROUP_SEND_FORCE_SESSIONS === 'true',
-        clearSenderKeyMemory: process.env.WA_GROUP_SEND_CLEAR_SENDER_KEY !== 'false',
-        failOnWarmupError: false,
-      }).catch(e => {
-        const failureClass =
-          classifyWhatsAppSendFailure(e) === 'timeout' ? 'timeout' : 'group_metadata';
-        throw this.buildSendError(failureClass, raw, normalized, true, started, 1, e);
-      });
-    }
 
     this.logger.info(
-      `Sending WhatsApp message rawJid=${raw} normalizedJid=${normalized} type=${isGroup ? 'group' : 'direct'}${groupRepair?.groupSubject ? ` groupSubject="${groupRepair.groupSubject}" participants=${groupRepair.participantCount}` : ''}`
+      `Sending WhatsApp message rawJid=${raw} normalizedJid=${normalized} type=${isGroup ? 'group' : 'direct'}`
     );
     await this.guardDirectSend(raw, started);
     const quoted = await this.buildQuotedFromId(options?.replyToMessageId, raw);
@@ -3887,8 +3887,6 @@ export class BaileysClient extends EventEmitter {
     const ownJid = this.sock?.user?.id;
     try {
       const sent = await this.sendTextWithTimeout(raw, content, timeoutMs, {
-        useCachedGroupMetadata: isGroup ? false : undefined,
-        useUserDevicesCache: isGroup ? false : undefined,
         quoted,
         messageId: options?.messageId,
         ephemeralExpiration,
@@ -3927,7 +3925,7 @@ export class BaileysClient extends EventEmitter {
       if (e instanceof SendAlreadyClaimedError || e instanceof GroupSendPermissionError) throw e;
       const failureClass = classifyWhatsAppSendFailure(e);
       this.logger.warn(
-        `WhatsApp send attempt failed failureClass=${failureClass} rawJid=${raw} normalizedJid=${normalized} attempt=1 elapsedMs=${Date.now() - started}${groupRepair?.groupSubject ? ` groupSubject="${groupRepair.groupSubject}"` : ''}: ${e?.message || e}`
+        `WhatsApp send attempt failed failureClass=${failureClass} rawJid=${raw} normalizedJid=${normalized} attempt=1 elapsedMs=${Date.now() - started}: ${e?.message || e}`
       );
 
       if (isGroup && !options?.messageId && this.shouldRetryGroupSend(failureClass)) {
@@ -3980,7 +3978,7 @@ export class BaileysClient extends EventEmitter {
             started,
             2,
             retryError,
-            repair || groupRepair
+            repair
           );
         }
       }
@@ -3988,7 +3986,7 @@ export class BaileysClient extends EventEmitter {
       this.logger.error(
         `Failed to send WhatsApp message failureClass=${failureClass} rawJid=${raw} normalizedJid=${normalized} elapsedMs=${Date.now() - started}: ${e?.message || e}`
       );
-      throw this.buildSendError(failureClass, raw, normalized, isGroup, started, 1, e, groupRepair);
+      throw this.buildSendError(failureClass, raw, normalized, isGroup, started, 1, e);
     }
   }
 
@@ -6292,7 +6290,7 @@ export class BaileysClient extends EventEmitter {
     };
   }
 
-  /** Reads provider metadata on every call, including each retry after a role change. */
+  /** Uses bounded metadata, invalidated by participant and group changes. */
   async getChatSendPermission(chatId: string): Promise<ChatSendPermission> {
     return (await this.readChatSendPermission(chatId)).permission;
   }
@@ -6316,7 +6314,7 @@ export class BaileysClient extends EventEmitter {
       };
     try {
       const meta = await this.race(
-        this.fetchGroupMetadata(raw, true),
+        this.fetchGroupMetadata(raw),
         10_000,
         'Group sending permission timeout'
       );
@@ -6713,12 +6711,15 @@ export class BaileysClient extends EventEmitter {
 
     const applied: string[] = [];
     for (const step of steps) {
+      this.invalidateGroupMetadata(raw);
       try {
-        await this.groupCall(`the ${step.name} change`, raw, step.run);
+        await this.groupCall(`the ${step.name} change`, raw, step.run).finally(() =>
+          this.invalidateGroupMetadata(raw)
+        );
         applied.push(step.name);
       } catch (e: any) {
         if (!applied.length) throw e;
-        this.groupMetaCache.delete(raw);
+        this.invalidateGroupMetadata(raw);
         // What already went out is recorded before the error is answered.
         if (this.ingest && applied.includes('subject')) {
           await recordGroupChange(raw, { subject: wanted.subject }).catch((err: any) => {
@@ -6741,7 +6742,7 @@ export class BaileysClient extends EventEmitter {
     let group: GroupStateView | null = null;
     let persisted = false;
     if (applied.length) {
-      this.groupMetaCache.delete(raw);
+      this.invalidateGroupMetadata(raw);
       const refreshed = await this.fetchGroupMetadata(raw, true).catch(() => undefined);
       if (refreshed) group = this.groupView(refreshed, own);
       if (this.ingest && applied.includes('subject')) {
@@ -6814,14 +6815,14 @@ export class BaileysClient extends EventEmitter {
       targets.push({ input: member.input, sent, aliases: Array.from(new Set([sent, ...aliases])) });
     }
 
+    this.invalidateGroupMetadata(raw);
     const answer = await this.groupCall(`the ${verb} of participants`, raw, () =>
       sock.groupParticipantsUpdate(
         raw,
         targets.map(t => t.sent),
         verb
       )
-    );
-    this.groupMetaCache.delete(raw);
+    ).finally(() => this.invalidateGroupMetadata(raw));
     const entries = (answer || []).map(entry => ({
       status: entry?.status === undefined || entry?.status === null ? null : String(entry.status),
       jid: entry?.jid ? jidNormalizedUser(entry.jid) : '',
@@ -7351,7 +7352,7 @@ export class BaileysClient extends EventEmitter {
         );
       }
       const done = async (changed: boolean): Promise<CommunityGroupResult> => {
-        this.groupMetaCache.delete(target);
+        this.invalidateGroupMetadata(target);
         const participating = await this.participatingGroups().catch(() => [] as GroupMetadata[]);
         const community = await this.describeCommunity(meta, participating, own).catch(() => null);
         this.logger.info(
@@ -7481,7 +7482,7 @@ export class BaileysClient extends EventEmitter {
           return !still || !ownParticipant(still, own);
         }
       );
-      this.groupMetaCache.delete(raw);
+      this.invalidateGroupMetadata(raw);
       this.logger.info(`Left community ${raw}${request.actor ? ` by ${request.actor}` : ''}`);
       return { communityId: raw, changed: true, confirmed: true };
     });
@@ -8058,7 +8059,7 @@ export class BaileysClient extends EventEmitter {
       await this.groupCall('the disappearing timer change', target.raw, () =>
         sock.groupToggleEphemeral(target.raw, seconds)
       );
-      this.groupMetaCache.delete(target.raw);
+      this.invalidateGroupMetadata(target.raw);
     } else {
       await this.whatsappCall(`the disappearing timer of ${target.raw}`, () =>
         this.sendWithReceiptSnapshot(sock, target.raw, { disappearingMessagesInChat: seconds })
@@ -8414,8 +8415,6 @@ export class BaileysClient extends EventEmitter {
       timeoutMs,
       `group metadata timeout after ${timeoutMs}ms`
     );
-    this.cacheGroupMetadata(meta);
-
     let senderKeyMemoryCleared = false;
     if (options.clearSenderKeyMemory) {
       await this.sock.authState.keys.set({ 'sender-key-memory': { [raw]: null } });
@@ -8643,7 +8642,7 @@ export class BaileysClient extends EventEmitter {
         const cached = this.groupMetaCache.get(jid);
         if (cached?.subject) return cached.subject;
         const meta = await socket.groupMetadata(jid);
-        if (this.sock === socket) this.cacheGroupMetadata(meta);
+        if (this.sock === socket) this.rememberGroupMetadata(meta);
         return meta.subject;
       },
       { isCurrent: () => this.sock === socket && this.isConnected() }
@@ -8670,11 +8669,18 @@ export class BaileysClient extends EventEmitter {
     if (!this.isGroupJid(rawJid)) {
       throw new CapabilityError('INVALID_CAPABILITY_INPUT', 'A group JID is required');
     }
-    const cached = this.groupMetaCache.get(rawJid);
-    if (cached && !force) return cached;
-    if (!this.sock) throw new Error('Client not initialized');
-    const meta = await this.sock.groupMetadata(rawJid);
-    this.cacheGroupMetadata(meta);
+    const socket = this.sock;
+    if (!socket) throw new Error('Client not initialized');
+    const meta = await this.groupMetadataReads.get(rawJid, socket, async () => {
+      const metadata = await this.race(
+        socket.groupMetadata(rawJid),
+        10_000,
+        'Group metadata lookup timeout'
+      );
+      if (this.sock !== socket) throw new Error('WhatsApp socket changed during metadata lookup');
+      return metadata;
+    }, force);
+    this.rememberGroupMetadata(meta);
     return meta;
   }
 
@@ -9489,7 +9495,17 @@ export class BaileysClient extends EventEmitter {
     );
   }
 
+  private invalidateGroupMetadata(raw: string): void {
+    this.groupMetaCache.delete(raw);
+    this.groupMetadataReads.invalidate(raw);
+  }
+
   private cacheGroupMetadata(meta: GroupMetadata): void {
+    this.groupMetadataReads.set(meta.id, meta, this.sock);
+    this.rememberGroupMetadata(meta);
+  }
+
+  private rememberGroupMetadata(meta: GroupMetadata): void {
     const raw = meta.id;
     const normalized = this.normalizeJid(raw);
     this.groupMetaCache.set(raw, meta);

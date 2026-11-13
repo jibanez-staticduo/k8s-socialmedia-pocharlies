@@ -5,6 +5,7 @@ import express from 'express';
 import pg from 'pg';
 import { BaileysClient } from './baileys-client';
 import { groupSendPermission, GroupSendPermissionError } from './group-send-permission';
+import { GroupMetadataCache } from './group-metadata-cache';
 import { createRouter } from './api/controller';
 import { generateHMACSignature } from './api/auth';
 
@@ -61,6 +62,7 @@ function fixture() {
     calls,
     setMeta: (value: any) => {
       meta = value;
+      client.invalidateGroupMetadata(GROUP);
     },
     claim: async () => {
       calls.claims++;
@@ -148,7 +150,7 @@ test('public text, voice, poll, event, contact and forwarding cannot bypass the 
   assert.equal(calls.persisted, 0);
 });
 
-test('fresh metadata permits promotion and prevents demotion, unknown metadata fails closed', async () => {
+test('invalidated metadata permits promotion and prevents demotion, unknown metadata fails closed', async () => {
   const { client, calls, claim, setMeta } = fixture();
   client.groupMetaCache.set(GROUP, metadata('admin'));
   await assert.rejects(
@@ -186,6 +188,60 @@ test('admin and superadmin accounts can send text and claim exactly once', async
   }
 });
 
+test('permission bursts and normal text sends share metadata without session repair or cache bypass', async () => {
+  const f = fixture();
+  f.setMeta(metadata('admin'));
+  const options: any[] = [];
+  const originalSend = f.sock.sendMessage;
+  f.sock.sendMessage = async (jid: string, content: any, opts: any) => {
+    options.push(opts);
+    return originalSend(jid, content, opts);
+  };
+  const permissions = await Promise.all(Array.from({ length: 20 }, () => f.client.getChatSendPermission(GROUP)));
+  assert.ok(permissions.every(permission => permission.canSend));
+  await f.client.sendMessage(GROUP, 'one');
+  await f.client.sendVoice(GROUP, Buffer.from('x'));
+  assert.equal(f.calls.metadata, 1);
+  assert.equal(f.calls.refresh, 0);
+  assert.ok(options.every(opts => opts?.useCachedGroupMetadata !== false));
+});
+
+test('live participant/group events invalidate permission roles; replaced socket events are ignored', async () => {
+  const f = fixture();
+  f.setMeta(metadata('admin'));
+  const handlers: Record<string, (event: any) => void> = {};
+  f.sock.ev = { on: (name: string, handler: (event: any) => void) => { handlers[name] = handler; } };
+  f.client.bindSocketEvents(async () => {});
+  assert.equal((await f.client.getChatSendPermission(GROUP)).canSend, true);
+  f.sock.groupMetadata = async () => { f.calls.metadata++; return metadata(); };
+  handlers['group-participants.update']({ id: GROUP, action: 'demote', participants: [LID] });
+  assert.equal((await f.client.getChatSendPermission(GROUP)).canSend, false);
+  f.sock.groupMetadata = async () => { f.calls.metadata++; return metadata('admin'); };
+  handlers['groups.update']([{ id: GROUP, announce: true }]);
+  assert.equal((await f.client.getChatSendPermission(GROUP)).canSend, true);
+  f.client.sock = { ...f.sock, groupMetadata: async () => metadata() };
+  assert.equal((await f.client.getChatSendPermission(GROUP)).canSend, false);
+  handlers['groups.upsert']([metadata('admin')]);
+  assert.equal((await f.client.getChatSendPermission(GROUP)).canSend, false);
+});
+
+test('a timed-out provider lookup releases single-flight and permits a later metadata read', async () => {
+  const f = fixture();
+  let now = 0;
+  f.client.groupMetadataReads = new GroupMetadataCache(30_000, () => now);
+  const race = f.client.race.bind(f.client);
+  let hung = true;
+  f.client.race = (promise: Promise<unknown>, ms: number, message: string) => {
+    if (hung && message === 'Group metadata lookup timeout') return Promise.reject(new Error(message));
+    return race(promise, ms, message);
+  };
+  f.sock.groupMetadata = () => hung ? new Promise(() => {}) : Promise.resolve(metadata('admin'));
+  assert.equal((await f.client.getChatSendPermission(GROUP)).reason, 'metadata_unavailable');
+  now = 2_000;
+  hung = false;
+  assert.equal((await f.client.getChatSendPermission(GROUP)).canSend, true);
+});
+
 test('text retry rechecks role and provider 403 is never retried or persisted', async () => {
   const f = fixture();
   f.setMeta(metadata('admin'));
@@ -208,7 +264,7 @@ test('text retry rechecks role and provider 403 is never retried or persisted', 
     (e: any) => e.details.failureClass === 'group_send_forbidden'
   );
   assert.equal(g.calls.sent, 1);
-  assert.equal(g.calls.refresh, 1);
+  assert.equal(g.calls.refresh, 0);
   assert.equal(g.calls.persisted, 0);
 });
 

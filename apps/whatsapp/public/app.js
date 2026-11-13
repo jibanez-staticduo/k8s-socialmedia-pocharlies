@@ -198,8 +198,13 @@ const getInflight = new Map();
 function api(path, data, onEvent, requestSignal) {
   if (data) return (async () => {
     if (['/api/send', '/api/upload', '/api/messages/reply', '/api/messages/compose'].includes(path)) await requireSendPermission(data.account, data.chat);
-    if (path === '/api/ai/chat' && data.allowSend !== false) data = {...data, allowSend: state.sending && await refreshSendPermission({account: data.account, chat: data.chat, version: state.version})};
-    return apiOnce(path, data, onEvent, requestSignal);
+    if (path === '/api/ai/chat' && data.allowSend !== false) data = {...data, allowSend: state.sending && await refreshSendPermission({account: data.account, chat: data.chat, version: state.version}, {fresh: true})};
+    const result = await apiOnce(path, data, onEvent, requestSignal);
+    if (path === '/api/groups/action') {
+      invalidateSendPermission(data.account, data.chat);
+      if (data.account === state.account && data.chat === state.chat) void refreshSendPermission();
+    }
+    return result;
   })();
   if (onEvent || requestSignal) return apiOnce(path, data, onEvent, requestSignal);
   const running = getInflight.get(path);
@@ -245,26 +250,50 @@ function query(path, extra = {}) { return `${path}?${new URLSearchParams({accoun
 function context() { return {account: state.account, chat: state.chat, version: state.version, allowSend: canSendToChat()}; }
 function current(ctx) { return ctx.version === state.version && ctx.account === state.account && ctx.chat === state.chat; }
 let sendPermission = null;
-let permissionRequest = 0;
+const permissionEntries = new Map();
+const PERMISSION_CACHE_MS = 30000;
+const PERMISSION_ERROR_CACHE_MS = 15000;
+const PERMISSION_CACHE_LIMIT = 32;
 const permissionNotice = node('div', 'notice');
 permissionNotice.id = 'chat-send-permission-notice';
 permissionNotice.setAttribute('role', 'status');
 permissionNotice.hidden = true;
 $('composer').before(permissionNotice);
 function isGroupChat(chat = state.chat) { return chat?.endsWith('@g.us') || (chat === state.chat && state.selectedChat?.isGroup === true); }
-function canSendToChat() { return state.sending && (!isGroupChat() || (sendPermission?.account === state.account && sendPermission?.chat === state.chat && sendPermission.canSend === true)); }
+function canSendToChat() { return state.sending && (!isGroupChat() || (sendPermission?.account === state.account && sendPermission?.chat === state.chat && sendPermission.expiresAt > Date.now() && sendPermission.canSend === true)); }
 function permissionLabel(permission) {
   return permission?.reason === 'admins_only' ? 'Solo los administradores pueden enviar mensajes a este grupo.' : 'No se pudo verificar el permiso de envío a este grupo. Se volverá a comprobar automáticamente.';
 }
-async function refreshSendPermission(ctx = context()) {
+function invalidateSendPermission(account, chat) {
+  permissionEntries.delete(JSON.stringify([account, chat]));
+  if (account === state.account && chat === state.chat) { sendPermission = null; updateControls(); }
+}
+async function refreshSendPermission(ctx = context(), {fresh = false} = {}) {
   if (!ctx.account || !ctx.chat) return false;
   if (!isGroupChat(ctx.chat)) return true;
-  const request = ++permissionRequest;
-  let result;
-  try { result = await apiOnce(`/api/chat-send-permission?${new URLSearchParams({account: ctx.account, chat: ctx.chat})}`, undefined, undefined, AbortSignal.timeout(10000)); }
-  catch { result = {canSend: false, reason: 'metadata_unavailable'}; }
-  if (current(ctx) && request === permissionRequest) {
-    sendPermission = {...result, account: ctx.account, chat: ctx.chat};
+  const key = JSON.stringify([ctx.account, ctx.chat]);
+  let entry = permissionEntries.get(key);
+  // Live hints, focus and polling share one lookup; writes bypass settled UI cache.
+  if (!entry || (!entry.promise && (fresh || entry.expiresAt <= Date.now()))) {
+    entry = {};
+    permissionEntries.set(key, entry);
+    entry.promise = (async () => {
+      try { return await apiOnce(`/api/chat-send-permission?${new URLSearchParams({account: ctx.account, chat: ctx.chat})}`, undefined, undefined, AbortSignal.timeout(10000)); }
+      catch { return {canSend: false, reason: 'metadata_unavailable'}; }
+    })().then(result => {
+      entry.result = result;
+      entry.expiresAt = Date.now() + (result.reason === 'metadata_unavailable' ? PERMISSION_ERROR_CACHE_MS : PERMISSION_CACHE_MS);
+      entry.promise = null;
+      for (const [cachedKey, cached] of permissionEntries) {
+        if (!cached.promise && (cached.expiresAt <= Date.now() || permissionEntries.size > PERMISSION_CACHE_LIMIT)) permissionEntries.delete(cachedKey);
+      }
+      return result;
+    });
+  }
+  const result = entry.promise ? await entry.promise : entry.result;
+  const valid = permissionEntries.get(key) === entry;
+  if (valid && current(ctx)) {
+    sendPermission = {...result, account: ctx.account, chat: ctx.chat, expiresAt: entry.expiresAt};
     if (result.canSend !== true) {
       if (result.reason === 'admins_only') {
         // A later role change must not revive a failed or queued send.
@@ -277,11 +306,11 @@ async function refreshSendPermission(ctx = context()) {
     }
     updateControls(); updatePollControls(); assistant?.select(context());
   }
-  return result.canSend === true;
+  return valid && result.canSend === true;
 }
 async function requireSendPermission(account, chat) {
   const ctx = {account, chat, version: state.version};
-  if (!state.sending || !(await refreshSendPermission(ctx))) {
+  if (!state.sending || !(await refreshSendPermission(ctx, {fresh: true}))) {
     const failure = new Error(permissionLabel(sendPermission));
     failure.status = 403; failure.code = 'group_send_forbidden';
     throw failure;
@@ -961,7 +990,7 @@ function closeMobileChat() {
   try { localStorage.removeItem(`wa:lastChat:${state.account}`); } catch {}
 }
 function selectChat(chat, {fromHistory = false, focusComposer = false} = {}) {
-  messageRenderer?.closeMediaViewer?.(); saveDraft(); cancelRecording(); cameraController?.close(); cancelAttachment(); state.selectedChat = chat; state.chat = chat.id; sendPermission = null; permissionRequest++; state.historyMode = false; historyNotice.hidden = true; state.version++; resetMessageHistory(); state.signature = ''; $('message').value = state.drafts.get(`${state.account}:${state.chat}`) || ''; resizeMessageInput(); $('chat-title').textContent = chat.name || chat.id;
+  messageRenderer?.closeMediaViewer?.(); saveDraft(); cancelRecording(); cameraController?.close(); cancelAttachment(); state.selectedChat = chat; state.chat = chat.id; sendPermission = null; state.historyMode = false; historyNotice.hidden = true; state.version++; resetMessageHistory(); state.signature = ''; $('message').value = state.drafts.get(`${state.account}:${state.chat}`) || ''; resizeMessageInput(); $('chat-title').textContent = chat.name || chat.id;
   // UX #2.4: sin dato real de estado no hay subtítulo; «Contacto» fijo no lo
   // tiene nadie en WhatsApp. Los grupos conservan «Grupo» (es verificable).
   $('chat-subtitle').textContent = chat.isGroup === true ? 'Grupo' : '';
@@ -1033,7 +1062,7 @@ async function switchAccount(accountId) {
   // carga en curso (loadChats background + state.chatLoading).
   liveUpdates?.start(accountId);
   if (mobileChatEntry()) history.replaceState({...history.state, socialMediaChat: false}, '');
-  state.chat = ''; sendPermission = null; permissionRequest++; state.historyMode = false; historyNotice.hidden = true; state.selectedChat = null; state.version++; resetMessageHistory(); state.chats = []; state.signature = '';
+  state.chat = ''; sendPermission = null; state.historyMode = false; historyNotice.hidden = true; state.selectedChat = null; state.version++; resetMessageHistory(); state.chats = []; state.signature = '';
   $('message').value = ''; resizeMessageInput(); $('chat-title').textContent = 'SocialMedia'; $('chat-subtitle').textContent = 'Selecciona un chat para empezar'; $('chat-subtitle').hidden = false; setConversationAvatar(); setAgentContext();
   $('messages').replaceChildren(node('div', 'welcome', 'Selecciona una conversación de esta cuenta.'));
   assistant?.select(context());

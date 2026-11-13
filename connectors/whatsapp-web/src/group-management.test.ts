@@ -134,7 +134,10 @@ function makeClient(
   const sock = {
     ev: {
       on: (event: string, fn: (u: any) => unknown) => {
-        handlers[event] = fn;
+        const previous = handlers[event];
+        handlers[event] = previous
+          ? async update => { await previous(update); await fn(update); }
+          : fn;
       },
     },
     user: { id: '34600111222:5@s.whatsapp.net', lid: '900:5@lid' },
@@ -1150,13 +1153,21 @@ test('joined group: metadata refused still records the row; a DB failure never e
   }
 });
 
-test('ingest off binds no group handlers at all (the pairing pool never writes)', () => {
+test('ingest off invalidates group metadata without database writes', async () => {
   useAccount('personal');
-  const { client, handlers } = makeClient({ ingest: false });
-  priv(client).bindSocketEvents(async () => {});
-  assert.equal(handlers['groups.upsert'], undefined);
-  assert.equal(handlers['groups.update'], undefined);
-  assert.equal(handlers['group-participants.update'], undefined);
+  const { calls: db, restore } = stubPool(() => []);
+  try {
+    const { client, handlers } = makeClient({ ingest: false });
+    priv(client).bindSocketEvents(async () => {});
+    await handlers['groups.upsert']([groupMeta()]);
+    await handlers['groups.update']([{ id: GROUP, announce: true }]);
+    await handlers['group-participants.update']({ id: GROUP, participants: [ME_LID], action: 'demote' });
+    await settle();
+    assert.deepEqual(db, []);
+    assert.equal(priv(client).groupMetaCache.has(GROUP), false);
+  } finally {
+    restore();
+  }
 });
 
 // ---------------------------------------------------------------------------

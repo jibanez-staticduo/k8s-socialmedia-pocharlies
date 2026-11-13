@@ -31,6 +31,15 @@ try {
     let failSend = false;
     let delayPermission = null;
     const aiTurns = [];
+    const revalidatePermission = () => page.evaluate(() => {
+      window.permissionClockOffset += 30001;
+      window.dispatchEvent(new Event('focus'));
+    });
+    await page.addInitScript(() => {
+      const realNow = Date.now;
+      window.permissionClockOffset = 0;
+      Date.now = () => realNow() + window.permissionClockOffset;
+    });
     await page.route('**/api/**', async route => {
       const request = route.request();
       const url = new URL(request.url());
@@ -76,7 +85,7 @@ try {
     assert.equal(aiTurns[0].allowSend,false,'private assistant must not receive WhatsApp send permission');
     await page.locator('#ai-close').click();
     allowed = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await revalidatePermission();
     await page.waitForFunction(() => !document.querySelector('#message').disabled);
     assert.equal(await page.locator('#chat-send-permission-notice').isVisible(),false);
     await page.locator('#message').fill('administrador');
@@ -92,22 +101,22 @@ try {
     assert.equal(await page.locator('[data-send-state="failed"]').count(),0);
     // An existing failed outbox entry must disappear when permission is revoked.
     allowed = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await revalidatePermission();
     await page.waitForFunction(() => !document.querySelector('#message').disabled);
     failSend = true;
     await page.locator('#message').fill('intento antiguo');
     await page.locator('#message').press('Enter');
     await page.waitForFunction(() => document.querySelector('[data-send-state="failed"]'));
     allowed = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await revalidatePermission();
     await page.waitForFunction(() => document.querySelector('#message').disabled && !document.querySelector('[data-send-state="failed"]'));
     allowed = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await revalidatePermission();
     await page.waitForFunction(() => !document.querySelector('#message').disabled);
     assert.equal(sends,2,'permission changes must not revive failed sends');
     // Fail closed on provider failure; a private chat remains usable.
     unavailable = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await revalidatePermission();
     await page.waitForFunction(() => document.querySelector('#message').disabled);
     if (mobile) await page.locator('#back').click();
     await page.locator('.chat-item').nth(1).click();
@@ -118,6 +127,7 @@ try {
     let release;
     delayPermission = new Promise(resolve => { release=resolve; });
     unavailable=false; allowed=false;
+    await page.evaluate(() => { window.permissionClockOffset += 30001; });
     await page.locator('.chat-item').first().click();
     if (mobile) await page.locator('#back').click();
     await page.locator('.chat-item').nth(1).click();
