@@ -142,6 +142,22 @@ test('chat preview renders WhatsApp markup but never a nested anchor (QA #15)', 
   assert.equal(treeText(preview), 'Hola fuerte https://x.test');
 });
 
+test('Hermes tool blocks stay inline in previews while full messages keep code blocks', () => {
+  const text = '*Buscando*\n```json\n{"query": "pedido"}\n```\n`web.extract`\n```\n{"urls": ["https://example.test/track"]}\n```';
+  for (const previewType of ['TEXT', 'IMAGE']) {
+    const preview = renderer.renderChatPreview({previewType, preview: text}, {document: fakeDocument});
+    assert.equal(preview.querySelector('.message-code-block'), null);
+    assert.equal(preview.querySelector('.message-inline-code'), null);
+    assert(preview.querySelector('.message-strong'));
+    assert.equal(treeText(preview), 'Buscando json {"query": "pedido"}  web.extract  {"urls": ["https://example.test/track"]} ');
+  }
+  const full = new FakeNode('div');
+  appendRichText(full, text, fakeDocument);
+  assert.equal(full.querySelectorAll('.message-code-block').length, 2);
+  assert(full.querySelector('.message-inline-code'));
+  assert.match(treeText(full), /\n/);
+});
+
 test('parseRichText renders supported WhatsApp formatting without treating HTML as markup', () => {
   const tokens = parseRichText('*negrita* _cursiva_ ~tachado~ `codigo` ```bloque```');
 

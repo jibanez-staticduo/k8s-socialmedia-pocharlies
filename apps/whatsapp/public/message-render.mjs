@@ -304,7 +304,7 @@ function makeElement(documentRef, tag, className, text) {
   return element;
 }
 
-function appendToken(parent, token, documentRef) {
+function appendToken(parent, token, documentRef, preview = false) {
   if (token.type === 'text') {
     parent.append(documentRef.createTextNode(token.value));
     return;
@@ -318,10 +318,14 @@ function appendToken(parent, token, documentRef) {
     return;
   }
   if (token.type === 'code') {
-    parent.append(makeElement(documentRef, 'code', 'message-inline-code', token.value));
+    parent.append(preview ? documentRef.createTextNode(token.value) : makeElement(documentRef, 'code', 'message-inline-code', token.value));
     return;
   }
   if (token.type === 'code-block') {
+    if (preview) {
+      parent.append(documentRef.createTextNode(token.value));
+      return;
+    }
     const pre = makeElement(documentRef, 'pre', 'message-code-block');
     pre.append(makeElement(documentRef, 'code', '', token.value));
     parent.append(pre);
@@ -329,7 +333,7 @@ function appendToken(parent, token, documentRef) {
   }
   const tag = token.type === 'strong' ? 'strong' : token.type === 'em' ? 'em' : 'del';
   const element = makeElement(documentRef, tag, `message-${token.type}`);
-  for (const child of token.children || []) appendToken(element, child, documentRef);
+  for (const child of token.children || []) appendToken(element, child, documentRef, preview);
   parent.append(element);
 }
 
@@ -1123,8 +1127,10 @@ function messageKindLine(documentRef, type, value, { unavailable = false, richTe
   const label = unavailable ? 'Mensaje no disponible' : textValue(value).trim() || kind?.label || 'Mensaje no disponible';
   if (kind || unavailable || !textValue(value).trim()) line.append(messageIcon(documentRef, unavailable || !kind ? 'unavailable' : kind.icon));
   const labelElement = makeElement(documentRef, 'span', 'message-kind-label');
-  // richText: el preview del chat pinta el marcado de WhatsApp (*negrita*, etc.) sin dejarlo literal.
-  if (richText) appendRichText(labelElement, label, documentRef, false);
+  // A fixed-height sidebar row cannot contain message blocks or code scrollers.
+  if (richText) {
+    for (const token of parseRichText(label.replace(/\s+/g, ' '), false)) appendToken(labelElement, token, documentRef, true);
+  }
   else labelElement.textContent = label;
   line.append(labelElement);
   return line;
