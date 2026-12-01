@@ -10,7 +10,7 @@ import {
 } from '@mcp-socialmedia/shared';
 import { connectorApiGate } from './api-gate';
 import { discoverFacebookInstagramAccount, InstagramAPI, InstagramConfig } from './instagram-api';
-import { WebhookEvent, WebhookLog, createWebhookRouter } from './webhook';
+import { WebhookEvent, WebhookLog, createWebhookRouter, dmConversationId } from './webhook';
 import { webhookAuthorization } from './webhook-access';
 import { loadConfiguredAccounts, accountAuthorization, secretMatches } from './account-access';
 import { InstagramEventPublisher } from './publisher';
@@ -121,17 +121,18 @@ export function loadAccounts(
         appId: env[`${prefix}APP_ID`] || fbAppId,
         appSecret: env[`${prefix}APP_SECRET`] || fbAppSecret,
         fbAccessToken: env[`${prefix}FB_ACCESS_TOKEN`] || undefined,
+        instagramUserId: env[`${prefix}INSTAGRAM_USER_ID`] || undefined,
       };
-      if (!accessToken) {
-        if (storeEnabled) {
-          accounts.set(name, { name, api: new InstagramAPI(config), config, ready: false });
-          info(`Loaded store-only account ${name} — credential-store ENABLED`);
-        } else {
-          logger.warn({ account: name }, `Skipping account — no ${prefix}ACCESS_TOKEN`);
-        }
+      const ready = Boolean(accessToken || (config.fbAccessToken && config.instagramUserId));
+      if (!ready && !storeEnabled) {
+        logger.warn({ account: name }, `Skipping account — no ${prefix}ACCESS_TOKEN`);
         continue;
       }
-      accounts.set(name, { name, api: new InstagramAPI(config), config });
+      accounts.set(name, { name, api: new InstagramAPI(config), config, ready });
+      if (!ready) {
+        info(`Loaded store-only account ${name} — credential-store ENABLED`);
+        continue;
+      }
       logger.info(
         { account: name, businessAccountId, hasFbToken: !!config.fbAccessToken },
         'Loaded account'
@@ -141,7 +142,9 @@ export function loadAccounts(
     // Legacy single-account mode
     const accessToken = env.INSTAGRAM_ACCESS_TOKEN || '';
     const businessAccountId = env.INSTAGRAM_BUSINESS_ACCOUNT_ID || '';
-    if (!accessToken) {
+    const fbAccessToken = env.INSTAGRAM_FB_ACCESS_TOKEN || undefined;
+    const instagramUserId = env.INSTAGRAM_USER_ID || undefined;
+    if (!accessToken && !(fbAccessToken && instagramUserId)) {
       return zeroAccounts('No accounts configured.');
     }
     const config: InstagramConfig = {
@@ -149,7 +152,8 @@ export function loadAccounts(
       businessAccountId,
       appId: fbAppId,
       appSecret: fbAppSecret,
-      fbAccessToken: env.INSTAGRAM_FB_ACCESS_TOKEN || undefined,
+      fbAccessToken,
+      instagramUserId,
     };
     accounts.set('default', { name: 'default', api: new InstagramAPI(config), config });
     logger.info(
@@ -212,61 +216,67 @@ async function registerInstagramIds(
   accounts: Map<string, AccountEntry>
 ): Promise<Map<string, string>> {
   const bizIdToAccount = new Map<string, string>();
-  for (const [name, entry] of accounts) {
-    if (entry.config.businessAccountId) {
-      bizIdToAccount.set(entry.config.businessAccountId, name);
+  const tokenUses = new Map<string, number>();
+  const claim = (id: string, name: string): boolean => {
+    const existing = bizIdToAccount.get(id);
+    if (existing && existing !== name) {
+      logger.warn({ account: name, existing }, 'Instagram id already claimed by another account');
+      return false;
     }
-    if (entry.ready === false) continue;
-    // Fetch the Instagram User ID (user_id) from /me and register it too
-    try {
-      const meUrl = instagramMeUrl(entry.config.accessToken);
-      const res = await fetch(meUrl);
-      if (res.ok) {
-        const data = (await res.json()) as { id?: string; user_id?: string };
-        if (data.id) bizIdToAccount.set(data.id, name);
-        if (data.user_id) bizIdToAccount.set(data.user_id, name);
-        // Propagate the IG User ID into the API client — graph.facebook.com
-        // endpoints (hashtag/business_discovery) require it instead of the
-        // legacy `businessAccountId`.
-        if (data.user_id) entry.api.setInstagramUserId(data.user_id);
-        logger.info(
-          { account: name, id: data.id, user_id: data.user_id },
-          'Registered Instagram IDs for routing'
-        );
-      } else if (entry.config.fbAccessToken) {
-        try {
-          const facebookAccount = await discoverFacebookInstagramAccount(
-            entry.config.fbAccessToken,
-            entry.config.businessAccountId
-          );
-          if (facebookAccount) {
-            entry.api.setFacebookPrimary(facebookAccount.id);
-            bizIdToAccount.set(facebookAccount.id, name);
-            logger.info(
-              {
-                account: name,
-                instagramUserId: facebookAccount.id,
-                username: facebookAccount.username,
-              },
-              'Using Facebook Login system-user token after Instagram Login token validation failed'
-            );
-          } else {
-            logger.warn(
-              { account: name, status: res.status },
-              'Instagram Login token invalid and Facebook Login account could not be resolved'
-            );
+    bizIdToAccount.set(id, name);
+    return true;
+  };
+
+  // Reserve configured IDs for all accounts before a shared token can discover an alias.
+  for (const [name, entry] of accounts) {
+    const { businessAccountId, instagramUserId, fbAccessToken } = entry.config;
+    for (const id of [businessAccountId, instagramUserId]) {
+      if (id && !claim(id, name)) throw new Error(`Conflicting Instagram IDs for account '${name}'`);
+    }
+    if (fbAccessToken) tokenUses.set(fbAccessToken, (tokenUses.get(fbAccessToken) ?? 0) + 1);
+  }
+  for (const [name, { api, config, ready }] of accounts) {
+    const { accessToken, businessAccountId, fbAccessToken, instagramUserId } = config;
+    if (instagramUserId) {
+      if (fbAccessToken) api.setFacebookPrimary(instagramUserId);
+      continue;
+    }
+    if (accessToken && ready !== false) {
+      try {
+        const res = await fetch(instagramMeUrl(accessToken));
+        if (res.ok) {
+          const { id, user_id: userId } = (await res.json()) as { id?: string; user_id?: string };
+          const userIdClaimed = userId && claim(userId, name);
+          const idClaimed = id && claim(id, name);
+          const ownId = userIdClaimed ? userId : idClaimed ? id : undefined;
+          if (ownId) {
+            api.setInstagramUserId(ownId);
+            continue;
           }
-        } catch (facebookError) {
-          logger.warn(
-            { account: name, status: res.status, err: String(facebookError) },
-            'Instagram Login token invalid and Facebook Login fallback failed'
-          );
+        } else {
+          logger.warn({ account: name, status: res.status }, 'Failed to fetch IG IDs from /me');
         }
-      } else {
-        logger.warn({ account: name, status: res.status }, 'Failed to fetch IG IDs from /me');
+      } catch {
+        logger.warn({ account: name }, 'Error fetching IG IDs');
       }
-    } catch (err) {
-      logger.warn({ account: name, err: String(err) }, 'Error fetching IG IDs');
+    }
+    if (fbAccessToken) {
+      try {
+        const facebookAccount = await discoverFacebookInstagramAccount(
+          fbAccessToken,
+          businessAccountId
+        );
+        const sharedToken = (tokenUses.get(fbAccessToken) ?? 0) > 1;
+        if (
+          facebookAccount &&
+          (!sharedToken || facebookAccount.id === businessAccountId) &&
+          claim(facebookAccount.id, name)
+        ) {
+          api.setFacebookPrimary(facebookAccount.id);
+        }
+      } catch {
+        logger.warn({ account: name }, 'Facebook Login account discovery failed');
+      }
     }
   }
   return bizIdToAccount;
@@ -289,6 +299,11 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
   const WEBHOOK_VERIFY_TOKEN = env.WEBHOOK_VERIFY_TOKEN || '';
 
   const bizIdToAccount = await registerInstagramIds(accounts);
+  const ownIds = new Map<string, string>();
+  for (const [account, { config }] of accounts) {
+    const ownId = config.instagramUserId || config.businessAccountId;
+    if (bizIdToAccount.get(ownId) === account) ownIds.set(account, ownId);
+  }
 
   const app = express();
   app.use(express.json({ verify: (req, _res, buffer) => {
@@ -298,22 +313,70 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
   // CONTRACT: http.instagram-connector.webhook.v1 — raw-body signature required in every account mode.
   // Meta signs webhooks in both registry and legacy environment account modes.
   const hasStoreOnlyAccount = Boolean(credentialStore) && [...accounts.values()]
-    .some(entry => entry.ready === false && Boolean(entry.config.businessAccountId));
+    .some(entry => entry.ready === false && Boolean(entry.config.businessAccountId || entry.config.instagramUserId));
   if (configured || hasStoreOnlyAccount) {
     const webhookAccounts = new Map([...accounts].map(([name, entry]) => [name, {
       ready: (entry.ready ?? Boolean(entry.config.accessToken)) ||
-        (Boolean(credentialStore) && Boolean(entry.config.businessAccountId)),
+        (Boolean(credentialStore) && Boolean(entry.config.businessAccountId || entry.config.instagramUserId)),
       config: entry.config,
     }]));
     app.use('/webhook', webhookAuthorization(webhookAccounts, bizIdToAccount, verifyToken));
   }
 
+  type PeerDetails = { username?: string; providerConversationId: string };
+  const peerCache = new Map<
+    string,
+    { peers: Map<string, PeerDetails>; fetchedAt: number; pending?: Promise<void> }
+  >();
+
+  async function resolvePeer(account: string, peerId: string): Promise<PeerDetails | undefined> {
+    const entry = accounts.get(account);
+    if (!entry || !ownIds.has(account) || peerId === ownIds.get(account)) return undefined;
+    if (entry.config.primaryApi !== 'facebook-login' && (!entry.config.accessToken || entry.ready === false)) {
+      return undefined;
+    }
+    const cached = peerCache.get(account) ?? { peers: new Map<string, PeerDetails>(), fetchedAt: 0 };
+    const peer = cached.peers.get(peerId);
+    if (Date.now() - cached.fetchedAt < (peer?.username ? 60 * 60_000 : 60_000)) return peer;
+    peerCache.set(account, cached);
+    cached.pending ??= entry.api.getConversationParticipants()
+      .then(({ data }) => {
+        const peers = new Map<string, PeerDetails>();
+        for (const conversation of data) {
+          if (!conversation?.id) continue;
+          for (const participant of conversation.participants?.data ?? []) {
+            if (!participant?.id) continue;
+            peers.set(participant.id, {
+              username: participant.username,
+              providerConversationId: conversation.id,
+            });
+          }
+        }
+        cached.peers = peers;
+      })
+      .catch(() => {
+        (opts.log ?? logger).warn({ account }, 'Instagram peer username lookup failed');
+      })
+      .finally(() => {
+        cached.fetchedAt = Date.now();
+        cached.pending = undefined;
+      });
+    await cached.pending;
+    return cached.peers.get(peerId);
+  }
+
   // Webhook routes — shared endpoint, routes by business account ID in payload
   app.use(
     '/',
-    createWebhookRouter(verifyToken, bizIdToAccount, (account, event) => {
+    createWebhookRouter(verifyToken, bizIdToAccount, async (account, event) => {
+      if (event.type === 'dm' && event.peerId) {
+        const peer = await resolvePeer(account, event.peerId);
+        event.peerUsername = peer?.username;
+        event.providerConversationId = peer?.providerConversationId;
+        if (event.direction === 'INBOUND') event.senderUsername = event.peerUsername;
+      }
       publisher.publish(account, event);
-    }, { secrets: metaAppSecrets(env, accounts), log: opts.log })
+    }, { secrets: metaAppSecrets(env, accounts), log: opts.log, ownIds })
   );
 
   // Health check — all accounts
@@ -593,7 +656,29 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
     if (!entry) return res.status(404).json({ error: `Account '${req.params.account}' not found` });
     try {
       const { recipient_id, message } = req.body;
-      res.json(await entry.api.sendMessage(recipient_id, message));
+      const result = await entry.api.sendMessage(recipient_id, message);
+      const timestamp = new Date().toISOString();
+      const ownId = ownIds.get(entry.name);
+      // Actor credentials can represent a different Instagram account. Publish only
+      // from the configured account client that owns this index namespace.
+      if (ownId && accounts.get(entry.name)?.api === entry.api && result.message_id) {
+        const peerId = result.recipient_id || recipient_id;
+        const peer = await resolvePeer(entry.name, peerId);
+        publisher.publish(entry.name, {
+          type: 'dm',
+          direction: 'OUTBOUND',
+          senderId: ownId,
+          peerId,
+          peerUsername: peer?.username,
+          providerConversationId: peer?.providerConversationId,
+          conversationId: dmConversationId(peerId, ownId),
+          messageId: result.message_id,
+          text: message,
+          timestamp,
+          raw: result,
+        });
+      }
+      res.json(result);
     } catch (error) {
       res.status(500).json({ error: String(error) });
     }

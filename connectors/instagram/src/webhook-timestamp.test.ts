@@ -51,7 +51,7 @@ async function boot(): Promise<{
   const router = createWebhookRouter(
     'verify-token',
     new Map([[BIZ_ID, 'skirmshop']]),
-    (_account, event) => events.push(event),
+    (_account, event) => { events.push(event); },
     { secrets: [SECRET], log: { warn: () => {} } }
   );
   const app = express();

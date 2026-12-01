@@ -23,10 +23,11 @@ import type {
   StoredCredential,
 } from '@mcp-socialmedia/shared';
 import { createInstagramApp, loadAccounts } from './main';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHmac } from 'node:crypto';
+import type { WebhookEvent } from './webhook';
 
 /** Env without a single account field — the exact state C10 leaves behind. */
 const EMPTY_ACCOUNTS_ENV = {
@@ -187,14 +188,106 @@ async function listen(app: Awaited<ReturnType<typeof createInstagramApp>>): Prom
 
 /** SKIRM-112: /api/v1 needs the connector signature; a GET signs `{}`. */
 const CONNECTOR_KEY = 'boot-test-connector-key';
-function connectorHeaders(extra: Record<string, string>): Record<string, string> {
+function connectorHeaders(extra: Record<string, string>, body: unknown = {}): Record<string, string> {
   const ts = Math.floor(Date.now() / 1000);
   return {
     'x-connector-timestamp': String(ts),
-    'x-connector-signature': generateHMACSignature({}, ts, CONNECTOR_KEY),
+    'x-connector-signature': generateHMACSignature(body, ts, CONNECTOR_KEY),
     ...extra,
   };
 }
+
+test('registry routes two accounts on one system token and keeps API and mobile DMs in the inbound thread', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ig-system-token-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'accounts.json');
+  writeFileSync(file, JSON.stringify(['first', 'second'].map(name =>
+    ({ channel: 'instagram', accountId: name, enabled: true, secretEnv: name })
+  )));
+  const env = {
+    SOCIAL_ACCOUNTS_FILE: file,
+    INSTAGRAM_ACCOUNTS: 'first,second',
+    INSTAGRAM_FIRST_BUSINESS_ACCOUNT_ID: 'legacy-first',
+    INSTAGRAM_SECOND_BUSINESS_ACCOUNT_ID: 'legacy-second',
+    INSTAGRAM_FIRST_INSTAGRAM_USER_ID: '1001',
+    INSTAGRAM_SECOND_INSTAGRAM_USER_ID: '1002',
+    INSTAGRAM_FIRST_FB_ACCESS_TOKEN: 'shared-fake-system-token',
+    INSTAGRAM_SECOND_FB_ACCESS_TOKEN: 'shared-fake-system-token',
+    INSTAGRAM_FIRST_APP_SECRET: 'first-meta',
+    INSTAGRAM_SECOND_APP_SECRET: 'second-meta',
+    first: 'first-api',
+    second: 'second-api',
+    WEBHOOK_VERIFY_TOKEN: 'meta-verify',
+    CONNECTOR_SHARED_SECRET: CONNECTOR_KEY,
+  };
+  const fetchLocal = globalThis.fetch;
+  const graphCalls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname === '127.0.0.1') return fetchLocal(input, init);
+    assert.equal(url.hostname, 'graph.facebook.com');
+    assert.equal(url.searchParams.get('access_token'), 'shared-fake-system-token');
+    const [, , id, route] = url.pathname.split('/');
+    graphCalls.push(`${id}/${route}`);
+    if (route === 'conversations') {
+      assert.equal(url.searchParams.get('fields'), 'id,participants');
+      return Response.json({ data: [{
+        id: `provider-${id}`, participants: { data: [
+          { id, username: `own-${id}` }, { id: '4000', username: `customer-${id}` },
+        ] },
+      }] });
+    }
+    assert.equal(route, 'messages');
+    assert.equal(init?.method, 'POST');
+    return Response.json({ recipient_id: '4000', message_id: 'sent-id' });
+  };
+  t.after(() => { globalThis.fetch = fetchLocal; });
+  const published: Array<{ account: string; event: WebhookEvent }> = [];
+  const app = await createInstagramApp({
+    env, accounts: loadAccounts({ env }), credentialStore: null,
+    publisher: { publish(account, event) { published.push({ account, event }); } },
+  });
+  const { server, base } = await listen(app);
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+
+  const webhook = (accountId: string, sender: string, recipient: string, mid: string,
+    key: string, { echo = false, change = false } = {}) => {
+    const dm = { sender: { id: sender }, recipient: { id: recipient }, timestamp: 1700000000000,
+      message: { mid, text: mid, ...(echo ? { is_echo: true } : {}) } };
+    const body = JSON.stringify({ object: 'instagram', entry: [{
+      id: accountId, ...(change ? { changes: [{ field: 'messages', value: dm }] } : { messaging: [dm] }),
+    }] });
+    const signature = createHmac('sha256', key).update(body).digest('hex');
+    return fetchLocal(base + '/webhook', { method: 'POST', body,
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': `sha256=${signature}` } });
+  };
+  assert.equal((await webhook('legacy-first', '4000', '1001', 'in-first', 'first-meta')).status, 200);
+  assert.equal((await webhook('1002', '4000', '1002', 'in-second', 'second-meta', { change: true })).status, 200);
+  const send = { recipient_id: '4000', message: 'reply via API' };
+  const response = await fetchLocal(base + '/api/v1/second/messages/send', { method: 'POST',
+    body: JSON.stringify(send),
+    headers: connectorHeaders({ authorization: 'Bearer second-api', 'content-type': 'application/json' }, send) });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { recipient_id: '4000', message_id: 'sent-id' });
+  assert.equal((await webhook('1002', '1002', '4000', 'sent-id', 'second-meta', { echo: true })).status, 200);
+  assert.equal((await webhook('1002', '1002', '4000', 'mobile-id', 'second-meta', { change: true })).status, 200);
+  assert.equal((await webhook('1002', '1001', '4000', 'cross', 'second-meta', { echo: true })).status, 403);
+  assert.equal((await webhook('1002', '1002', '4000', 'wrong-key', 'first-meta', { echo: true })).status, 401);
+  assert.deepEqual(graphCalls, ['1001/conversations', '1002/conversations', '1002/messages']);
+  const expected = [
+    ['first', 'in-first', 'INBOUND', '4000-1001', 'customer-1001', 'provider-1001'],
+    ['second', 'in-second', 'INBOUND', '4000-1002', 'customer-1002', 'provider-1002'],
+    ['second', 'sent-id', 'OUTBOUND', '4000-1002', 'customer-1002', 'provider-1002'],
+    ['second', 'sent-id', 'OUTBOUND', '4000-1002', 'customer-1002', 'provider-1002'],
+    ['second', 'mobile-id', 'OUTBOUND', '4000-1002', 'customer-1002', 'provider-1002'],
+  ];
+  assert.deepEqual(published.map(({ account, event }) => [
+    account, event.messageId, event.direction, event.conversationId, event.peerUsername,
+    event.providerConversationId,
+  ]), expected);
+  assert.equal(published[4].event.senderUsername, undefined);
+  assert.equal(published[4].event.timestamp, '2023-11-14T22:13:20.000Z');
+});
 
 test('flag ON + env de cuentas vacío → arranca con 0 legacy y log claro (C1)', () => {
   const infos: string[] = [];

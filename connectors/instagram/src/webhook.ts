@@ -15,6 +15,10 @@ export interface WebhookEvent {
   type: 'dm' | 'comment' | 'mention' | 'story_mention' | 'unknown';
   senderId: string;
   senderUsername?: string;
+  peerUsername?: string;
+  direction?: 'INBOUND' | 'OUTBOUND';
+  peerId?: string;
+  providerConversationId?: string;
   conversationId?: string;
   messageId?: string;
   text?: string;
@@ -23,7 +27,55 @@ export interface WebhookEvent {
   raw: unknown;
 }
 
-type EventCallback = (account: string, event: WebhookEvent) => void;
+type EventCallback = (account: string, event: WebhookEvent) => void | Promise<void>;
+
+interface MessagingEvent {
+  sender?: { id?: string };
+  recipient?: { id?: string };
+  timestamp?: number | string;
+  message?: {
+    mid?: string;
+    text?: string;
+    is_echo?: boolean;
+    attachments?: Array<{ type?: string }>;
+  };
+}
+
+export function isOutboundDm(
+  event: MessagingEvent,
+  entryId: string | undefined,
+  accounts: Map<string, string>
+): boolean {
+  const senderId = event.sender?.id;
+  const senderAccount = senderId && accounts.get(senderId);
+  return (
+    event.message?.is_echo === true ||
+    Boolean(event.message && senderAccount && entryId && accounts.get(entryId) === senderAccount)
+  );
+}
+
+/** Match the peer-first key used for existing inbound DM rows. */
+export function dmConversationId(peerId: string, ownId: string): string | undefined {
+  return peerId && ownId ? `${peerId}-${ownId}` : undefined;
+}
+
+function dmEvent(value: MessagingEvent, outbound: boolean, ownId?: string): WebhookEvent {
+  const senderId = value.sender?.id || '';
+  const recipientId = value.recipient?.id || '';
+  const peerId = outbound ? recipientId : senderId;
+  const attachment = value.message?.attachments?.[0];
+  return {
+    type: 'dm',
+    direction: outbound ? 'OUTBOUND' : 'INBOUND',
+    senderId,
+    peerId,
+    conversationId: dmConversationId(peerId, ownId || (outbound ? senderId : recipientId)),
+    messageId: value.message?.mid,
+    text: value.message?.text || (attachment ? `[${attachment.type || 'attachment'}]` : undefined),
+    timestamp: webhookTimestampToIso(value.timestamp),
+    raw: value,
+  };
+}
 
 /** The only logger surface the webhook needs; a test seam, pino satisfies it. */
 export interface WebhookLog {
@@ -83,7 +135,7 @@ export function createWebhookRouter(
   verifyToken: string,
   bizIdToAccount: Map<string, string>,
   onEvent: EventCallback,
-  { secrets, log = logger }: { secrets: string[]; log?: WebhookLog }
+  { secrets, log = logger, ownIds }: { secrets: string[]; log?: WebhookLog; ownIds?: Map<string, string> }
 ): Router {
   const router = Router();
 
@@ -119,26 +171,34 @@ export function createWebhookRouter(
 
   // Resolve which account an entry belongs to
   function resolveAccount(entry: any): string {
-    // Try recipient ID from messaging events (legacy Messenger format)
-    for (const messaging of entry.messaging || []) {
-      const recipientId = messaging.recipient?.id;
-      if (recipientId && bizIdToAccount.has(recipientId)) {
-        return bizIdToAccount.get(recipientId)!;
-      }
+    const messages: MessagingEvent[] = [
+      ...(entry.messaging || []),
+      ...(entry.changes || []).map((change: any) => change.value || {}),
+    ];
+    for (const value of messages) {
+      const outbound = isOutboundDm(value, entry.id, bizIdToAccount);
+      const accountId = outbound ? value.sender?.id : value.recipient?.id;
+      const account = accountId && bizIdToAccount.get(accountId);
+      if (account) return account;
     }
-    // Try recipient ID from changes events (Instagram Business Login format)
-    for (const change of entry.changes || []) {
-      const recipientId = change.value?.recipient?.id;
-      if (recipientId && bizIdToAccount.has(recipientId)) {
-        return bizIdToAccount.get(recipientId)!;
-      }
-    }
-    // Try entry.id (page/account ID)
-    if (entry.id && bizIdToAccount.has(entry.id)) {
-      return bizIdToAccount.get(entry.id)!;
-    }
-    // Fallback: first account
-    return bizIdToAccount.values().next().value ?? 'unknown';
+    return bizIdToAccount.get(entry.id) ?? bizIdToAccount.values().next().value ?? 'unknown';
+  }
+
+  function emit(account: string, event: WebhookEvent): void {
+    void Promise.resolve()
+      .then(() => onEvent(account, event))
+      .catch(() => {
+        log.warn({ account, type: event.type }, 'Instagram webhook event publication failed');
+      });
+  }
+
+  function parseDm(account: string, entryId: string | undefined, value: MessagingEvent): WebhookEvent {
+    const outbound = isOutboundDm(value, entryId, bizIdToAccount);
+    const ownAlias = outbound ? value.sender?.id : value.recipient?.id;
+    const ownId = ownAlias && bizIdToAccount.get(ownAlias) === account
+      ? ownIds?.get(account)
+      : undefined;
+    return dmEvent(value, outbound, ownId);
   }
 
   // Incoming webhook events (POST)
@@ -164,26 +224,13 @@ export function createWebhookRouter(
       // Instagram Messaging (DMs)
       for (const messaging of entry.messaging || []) {
         if (messaging.message) {
-          const event: WebhookEvent = {
-            type: 'dm',
-            senderId: messaging.sender?.id || '',
-            conversationId: `${messaging.sender?.id}-${messaging.recipient?.id}`,
-            messageId: messaging.message.mid,
-            text: messaging.message.text,
-            timestamp: webhookTimestampToIso(messaging.timestamp),
-            raw: messaging,
-          };
-
-          if (messaging.message.attachments) {
-            event.text =
-              event.text || `[${messaging.message.attachments[0]?.type || 'attachment'}]`;
-          }
+          const event = parseDm(account, entry.id, messaging);
 
           logger.info(
             { account, senderId: event.senderId, text: event.text?.substring(0, 50) },
             'DM received'
           );
-          onEvent(account, event);
+          emit(account, event);
         }
       }
 
@@ -192,23 +239,12 @@ export function createWebhookRouter(
         // DMs come through `changes` with field=messages in the Business Login API
         if (change.field === 'messages') {
           const value = change.value || {};
-          const event: WebhookEvent = {
-            type: 'dm',
-            senderId: value.sender?.id || '',
-            conversationId: `${value.sender?.id}-${value.recipient?.id}`,
-            messageId: value.message?.mid,
-            text: value.message?.text,
-            timestamp: webhookTimestampToIso(value.timestamp),
-            raw: value,
-          };
-          if (value.message?.attachments) {
-            event.text = event.text || `[${value.message.attachments[0]?.type || 'attachment'}]`;
-          }
+          const event = parseDm(account, entry.id, value);
           logger.info(
             { account, senderId: event.senderId, text: event.text?.substring(0, 50) },
             'DM received (changes)'
           );
-          onEvent(account, event);
+          emit(account, event);
           continue;
         }
 
@@ -227,7 +263,7 @@ export function createWebhookRouter(
             { account, username: event.senderUsername, text: event.text?.substring(0, 50) },
             'Comment received'
           );
-          onEvent(account, event);
+          emit(account, event);
         }
 
         if (change.field === 'mentions') {
@@ -241,7 +277,7 @@ export function createWebhookRouter(
             raw: change.value,
           };
           logger.info({ account, username: event.senderUsername }, 'Mention received');
-          onEvent(account, event);
+          emit(account, event);
         }
 
         if (change.field === 'story_insights' || change.field === 'story_mentions') {
@@ -255,7 +291,7 @@ export function createWebhookRouter(
             raw: change.value,
           };
           logger.info({ account, username: event.senderUsername }, 'Story mention received');
-          onEvent(account, event);
+          emit(account, event);
         }
       }
     }

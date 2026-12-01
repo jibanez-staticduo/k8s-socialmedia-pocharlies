@@ -74,6 +74,7 @@ async function boot(env: NodeJS.ProcessEnv): Promise<Booted> {
   const logs: Booted['logs'] = [];
   const log: WebhookLog = { warn: (obj, msg) => logs.push({ obj, msg }) };
   const accounts = loadAccounts({ env, storeEnabled: false, onFatal: () => {}, info: () => {} });
+  for (const { api } of accounts.values()) api.getConversationParticipants = async () => ({ data: [] });
 
   // registerInstagramIds calls graph.instagram.com once per account at boot; a
   // 500 keeps the id taken from the env and nothing leaves the machine.

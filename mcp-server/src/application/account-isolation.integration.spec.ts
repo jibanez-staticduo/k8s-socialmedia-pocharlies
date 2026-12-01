@@ -1,12 +1,13 @@
 import { Client } from 'pg';
 import { join } from 'node:path';
 import { runMigrations } from '../infrastructure/database/migrate';
-import { InstagramIngestionService } from './instagram-ingestion.service';
+import { InstagramIngestionService, type InstagramEvent } from './instagram-ingestion.service';
 import { MessageIngestionService } from './message-ingestion.service';
 import { SearchService } from './search.service';
 import { DatabaseRepository } from '../infrastructure/database/repository';
 import { MCPServer } from '../mcp/server';
 import { requireAccount } from '../domain/account-registry';
+import { syncSocialAccounts } from '../infrastructure/database/social-accounts';
 
 const integration = process.env.ACCOUNT_INTEGRATION === 'true' ? describe : describe.skip;
 integration('real PostgreSQL account and channel isolation', () => {
@@ -20,6 +21,7 @@ integration('real PostgreSQL account and channel isolation', () => {
     await db.connect();
     await runMigrations(db);
     await db.query('BEGIN');
+    await syncSocialAccounts(db);
   }, 30000);
   afterAll(async () => {
     if (db) {
@@ -104,5 +106,53 @@ integration('real PostgreSQL account and channel isolation', () => {
       ).content[0].text
     );
     expect(data.messages).toEqual([]);
+  });
+
+  test('Instagram index lists both directions, deduplicates echoes and scopes cursor lookups', async () => {
+    const ig = new InstagramIngestionService(db as any);
+    const dm: InstagramEvent = {
+      platform: 'instagram', account: 'personal', eventType: 'dm', senderId: '4000',
+      peerId: '4000', conversationId: '4000-1000', providerConversationId: 'provider-shared',
+      messageId: 'inbound-test', direction: 'INBOUND', peerUsername: 'customer',
+      timestamp: '2026-11-30T14:00:00.000Z', text: 'inbound',
+    };
+    const outbound: InstagramEvent = {
+      ...dm, senderId: '1000', direction: 'OUTBOUND', messageId: 'outbound-test', text: 'API send',
+      peerUsername: undefined, timestamp: '2026-11-30T14:01:00.000Z',
+    };
+    await ig.handleEvent(dm);
+    await ig.handleEvent({ ...dm, account: 'instagram', text: 'other Instagram account' });
+    await ig.handleEvent(outbound);
+    await ig.handleEvent({ ...outbound, peerUsername: 'customer', text: 'echo of API send' });
+    await ig.handleEvent({ ...outbound, peerUsername: 'customer', messageId: 'mobile-test',
+      timestamp: '2026-11-30T14:02:00.000Z', text: 'mobile' });
+    await ig.handleEvent({ ...dm, providerConversationId: undefined, conversationId: 'provider-shared',
+      messageId: 'legacy-backfill', timestamp: '2026-11-30T13:59:00.000Z', text: 'backfill' });
+
+    const named = await db.query(
+      'SELECT id, name FROM conversations WHERE id = $1', ['ig_personal_thread_4000-1000']
+    );
+    expect(named.rows).toEqual([{ id: 'ig_personal_thread_4000-1000', name: 'customer' }]);
+
+    const server: any = Object.create(MCPServer.prototype);
+    server.dbClient = db;
+    const list = async (target: string, extra: Record<string, unknown> = {}) => JSON.parse(
+      (await server.canonicalListMessages({ channel: 'instagram', accountId: 'personal', target, ...extra }))
+        .content[0].text
+    );
+    for (const target of ['4000-1000', 'ig_personal_thread_4000-1000', 'provider-shared']) {
+      const { messages } = await list(target);
+      expect({ target, messages: messages.map((message: any) => [message.direction, message.content]) }).toEqual({ target, messages: [
+        ['OUTBOUND', 'mobile'], ['OUTBOUND', 'API send'], ['INBOUND', 'inbound'], ['INBOUND', 'backfill'],
+      ] });
+    }
+    const page = await list('provider-shared', { limit: 1 });
+    const followingPage = await list('provider-shared', { before: page.nextBefore, limit: 1 });
+    expect(followingPage.messages[0].content).toBe('API send');
+    const newerPage = await list('provider-shared', { after: followingPage.nextAfter });
+    expect(newerPage.messages.map((message: any) => message.content)).toEqual(['mobile']);
+    await expect(list('ig_instagram_thread_4000-1000')).resolves.toMatchObject({ messages: [] });
+    await expect(list('provider-shared', { before: 'ig_instagram_inbound-test' }))
+      .rejects.toThrow('Cursor message not found');
   });
 });

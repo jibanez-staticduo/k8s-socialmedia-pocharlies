@@ -1,4 +1,4 @@
-import { generateHMACSignature } from '@mcp-socialmedia/shared';
+import { generateHMACSignature, runWithRequestActor } from '@mcp-socialmedia/shared';
 import { useTestAccounts } from '../domain/test-accounts';
 import { MCPServer } from './server';
 import { SOCIAL_TOOL_REGISTRY } from './tool-registry';
@@ -1127,6 +1127,67 @@ describe('Socialmedia canonical v2 acceptance gaps', () => {
     });
   });
 
+  describe('Instagram message read sources', () => {
+    test.each([undefined, 'index'])('reads the scoped index when readSource is %s', async readSource => {
+      const server = createServer();
+      server.handleInstagramGetConversationMessages = jest.fn();
+      const result = await server.executeCanonicalTool(definition('social_list_messages'), {
+        channel: 'instagram',
+        accountId: 'skirmshop',
+        target: '4000-1001',
+        readSource,
+      });
+      expect(result.structuredContent).toMatchObject({
+        ok: true, data: { messages: [] }, meta: { source: { kind: 'localIndex' } },
+      });
+      expect(server.dbClient.query).toHaveBeenCalledWith(
+        expect.stringContaining("platform = 'instagram' AND account_id = $2"),
+        ['ig_skirmshop_thread_4000-1001', 'instagram:skirmshop', '4000-1001',
+          'ig_skirmshop_thread_', 50]
+      );
+      expect(server.handleInstagramGetConversationMessages).not.toHaveBeenCalled();
+    });
+
+    test('keeps explicit provider reads on the selected Instagram account', async () => {
+      const server = createServer();
+      server.handleInstagramGetConversationMessages = jest.fn(async () => legacy({ data: [] }));
+      const result = await server.executeCanonicalTool(definition('social_list_messages'), {
+        channel: 'instagram',
+        accountId: 'barbelpapis',
+        target: 'provider-id',
+        readSource: 'provider',
+      });
+      expect(result.structuredContent.meta.source.kind).toBe('providerQuery');
+      expect(server.handleInstagramGetConversationMessages).toHaveBeenCalledWith({
+        account: 'barbelpapis', conversationId: 'provider-id', limit: undefined,
+      });
+      expect(server.dbClient.query).not.toHaveBeenCalled();
+    });
+
+    test('a paired actor keeps using the provider and cannot read the configured account index', async () => {
+      const previous = process.env.CREDENTIAL_STORE_ENABLED;
+      process.env.CREDENTIAL_STORE_ENABLED = 'true';
+      try {
+        const server = createServer();
+        server.handleInstagramGetConversationMessages = jest.fn(async () => legacy({ data: [] }));
+        const args = { channel: 'instagram', accountId: 'barbelpapis', target: 'provider-id' };
+        await runWithRequestActor({ sub: 'instagram-test-actor' }, async () => {
+          const automatic = await server.executeCanonicalTool(definition('social_list_messages'), args);
+          expect(automatic.structuredContent.meta.source.kind).toBe('providerQuery');
+          const indexed = await server.executeCanonicalTool(definition('social_list_messages'), {
+            ...args, readSource: 'index',
+          });
+          expectStructuredError(indexed, 'unsupported_capability');
+        });
+        expect(server.handleInstagramGetConversationMessages).toHaveBeenCalledTimes(1);
+        expect(server.dbClient.query).not.toHaveBeenCalled();
+      } finally {
+        if (previous === undefined) delete process.env.CREDENTIAL_STORE_ENABLED;
+        else process.env.CREDENTIAL_STORE_ENABLED = previous;
+      }
+    });
+  });
+
   describe('unsupported read sources and structured errors', () => {
     const sourceCases: Array<[string, Record<string, unknown>]> = [
       [
@@ -1152,15 +1213,6 @@ describe('Socialmedia canonical v2 acceptance gaps', () => {
           channel: 'whatsapp',
           accountId: 'personal',
           target: '120363000@g.us',
-          readSource: 'index',
-        },
-      ],
-      [
-        'social_list_messages',
-        {
-          channel: 'instagram',
-          accountId: 'skirmshop',
-          target: 'conversation-1',
           readSource: 'index',
         },
       ],

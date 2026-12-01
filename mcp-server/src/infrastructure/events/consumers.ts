@@ -115,7 +115,7 @@ export class EventConsumers {
 
       // Instagram — wildcard `instagram.>` covers all of:
       // instagram.{account}.{type}.received  →  e.g. instagram.skirmshop.dm.received
-      // instagram.{account}.{type}.received  →  e.g. instagram.barbelpapis.comment.received
+      // instagram.{account}.dm.sent          →  API sends and outbound webhook echoes
       if (this.instagramService) {
         const igSub = this.nc.subscribe('instagram.>', {
           callback: async (err, msg) => {

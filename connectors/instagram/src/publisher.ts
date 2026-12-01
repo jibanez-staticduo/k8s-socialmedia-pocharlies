@@ -271,7 +271,8 @@ export class InstagramEventPublisher {
    * prefix; production always lands on the subjects consumers already read.
    */
   protected subjectFor(account: string, event: WebhookEvent): string {
-    return `instagram.${account}.${event.type}.received`;
+    const suffix = event.type === 'dm' && event.direction === 'OUTBOUND' ? 'sent' : 'received';
+    return `instagram.${account}.${event.type}.${suffix}`;
   }
 
   publish(account: string, event: WebhookEvent): void {
@@ -283,6 +284,10 @@ export class InstagramEventPublisher {
       eventType: event.type,
       senderId: event.senderId,
       senderUsername: event.senderUsername,
+      peerId: event.peerId,
+      peerUsername: event.peerUsername,
+      providerConversationId: event.providerConversationId,
+      direction: event.direction,
       conversationId: event.conversationId,
       messageId: event.messageId,
       text: event.text,

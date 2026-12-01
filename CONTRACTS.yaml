@@ -1153,6 +1153,10 @@ contracts:
     x-hub-signature-256 (sha256 HMAC over the original request bytes) using the routed
     account app secret; absent or invalid signatures return 401, unknown or conflicting
     recipients 403, and missing account credentials 503 before event publication.
+    Outbound DM echoes validate the sender against the routed account. DM events
+    use the peer-first thread key and may include the peer username from Graph
+    conversation participants. INSTAGRAM_<NAME>_INSTAGRAM_USER_ID pins the
+    account for webhook routing and Facebook Graph calls with shared system tokens.
     GET retains hub.mode=subscribe, hub.verify_token and hub.challenge verification.'
 - id: http.instagram-connector.health.v1
   kind: http-route

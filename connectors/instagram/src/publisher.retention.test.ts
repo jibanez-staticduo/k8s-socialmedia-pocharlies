@@ -124,6 +124,32 @@ function dmEvent(index: number): WebhookEvent {
   };
 }
 
+test('outbound Instagram DM publishes its peer and direction on the sent subject', async () => {
+  const stub = makeStubNats(STUB_PORT + 1);
+  const publisher = new InstagramEventPublisher(`nats://127.0.0.1:${STUB_PORT + 1}`);
+  try {
+    await stub.listen();
+    await publisher.connect();
+    publisher.publish('shop', {
+      ...dmEvent(0),
+      direction: 'OUTBOUND',
+      peerId: '4000',
+      peerUsername: 'customer',
+      providerConversationId: 'provider-id',
+    });
+    await waitFor(() => stub.messages.length === 1, 5000, 'sent event');
+    assert.equal(stub.messages[0].subject, 'instagram.shop.dm.sent');
+    const payload = JSON.parse(stub.messages[0].payload);
+    assert.equal(payload.direction, 'OUTBOUND');
+    assert.equal(payload.peerId, '4000');
+    assert.equal(payload.peerUsername, 'customer');
+    assert.equal(payload.providerConversationId, 'provider-id');
+  } finally {
+    await publisher.disconnect();
+    await stub.kill();
+  }
+});
+
 async function waitFor(condition: () => boolean, timeoutMs: number, what: string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

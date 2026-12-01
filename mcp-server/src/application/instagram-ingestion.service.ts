@@ -18,6 +18,10 @@ export interface InstagramEvent {
   eventType: 'dm' | 'comment' | 'mention' | 'story_mention' | 'media' | 'unknown';
   senderId: string;
   senderUsername?: string;
+  peerId?: string;
+  peerUsername?: string;
+  providerConversationId?: string;
+  direction?: 'INBOUND' | 'OUTBOUND';
   conversationId?: string;
   messageId?: string;
   text?: string;
@@ -52,10 +56,13 @@ export class InstagramIngestionService {
       let messageType: string;
       let waMessageId: string;
       let content = event.text || '';
+      const outbound = event.eventType === 'dm' && event.direction === 'OUTBOUND';
 
       if (event.eventType === 'dm') {
         convId = `ig_${event.account}_thread_${event.conversationId || event.senderId}`;
-        convName = event.senderUsername || event.senderId;
+        convName = event.peerUsername || (outbound
+          ? event.peerId || null
+          : event.senderUsername || event.senderId);
         convType = 'INDIVIDUAL';
         messageType = 'TEXT';
         waMessageId = event.messageId
@@ -111,19 +118,28 @@ export class InstagramIngestionService {
         instagram_sender_id: event.senderId,
         instagram_sender_username: event.senderUsername || null,
       };
+      const conversationMetadata = event.eventType === 'dm' && event.providerConversationId
+        ? JSON.stringify({ instagram_conversation_id: event.providerConversationId })
+        : null;
 
       await this.dbClient.query(
-        `INSERT INTO conversations (id, name, is_group, type, wa_chat_id, last_message_at, account)
+        `INSERT INTO conversations (id, name, is_group, type, wa_chat_id, last_message_at, account, metadata)
          -- ::text casts: the NAS fork rekeyed these identity columns to text
          -- (migration 008_provider_identity_schema); a text literal must not be
          -- offered as an untyped parameter on a column that could still be uuid.
-         VALUES ($1::text, $2, $3, $4, $1::text, $5, $6)
+         VALUES ($1::text, $2, $3, $4, $1::text, $5, $6, $7::jsonb)
          ON CONFLICT (id) DO UPDATE SET
-           name = COALESCE(EXCLUDED.name, conversations.name),
+           name = CASE
+             WHEN EXCLUDED.name ~ '^[0-9]+$' AND conversations.name !~ '^[0-9]+$'
+               THEN conversations.name
+             ELSE COALESCE(EXCLUDED.name, conversations.name)
+           END,
+           metadata = COALESCE(conversations.metadata || EXCLUDED.metadata, conversations.metadata,
+                               EXCLUDED.metadata),
            account = EXCLUDED.account,
            last_message_at = GREATEST(conversations.last_message_at, EXCLUDED.last_message_at),
            updated_at = now()`,
-        [convId, convName, isGroup, convType, ts, account]
+        [convId, convName, isGroup, convType, ts, account, conversationMetadata]
       );
 
       await this.dbClient.query(
@@ -146,7 +162,7 @@ export class InstagramIngestionService {
         `INSERT INTO messages (
            wa_message_id, conversation_id, sender_wa_id, wa_timestamp,
            direction, content, message_type, is_forwarded, platform, metadata, account
-         ) VALUES ($1, $2, $3, $4, 'INBOUND', $5, $6, false, 'instagram', $7, $8)
+         ) VALUES ($1, $2, $3, $4, $9, $5, $6, false, 'instagram', $7, $8)
          ON CONFLICT (wa_message_id) DO NOTHING`,
         [
           waMessageId,
@@ -157,6 +173,7 @@ export class InstagramIngestionService {
           messageType,
           JSON.stringify(metadata),
           account,
+          outbound ? 'OUTBOUND' : 'INBOUND',
         ]
       );
 

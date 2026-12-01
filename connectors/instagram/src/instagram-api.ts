@@ -132,7 +132,7 @@ export class InstagramAPI {
   private primaryAccountId(): string {
     return this.config.primaryApi === 'facebook-login'
       ? this.fbUserId()
-      : this.config.businessAccountId;
+      : this.config.businessAccountId || this.fbUserId();
   }
 
   private primaryBaseUrl(): string {
@@ -154,7 +154,8 @@ export class InstagramAPI {
     endpoint: string,
     params: Record<string, string> = {},
     method: 'GET' | 'POST' = 'GET',
-    body?: Record<string, string | string[]>
+    body?: Record<string, string | string[]>,
+    signal?: AbortSignal
   ): Promise<T> {
     const url = new URL(`${this.primaryBaseUrl()}${endpoint}`);
     url.searchParams.set('access_token', this.primaryAccessToken());
@@ -162,7 +163,7 @@ export class InstagramAPI {
       url.searchParams.set(key, value);
     }
 
-    const options: RequestInit = { method };
+    const options: RequestInit = { method, signal };
     if (method === 'POST' && body) {
       options.headers = { 'Content-Type': 'application/json' };
       options.body = JSON.stringify(body);
@@ -251,6 +252,16 @@ export class InstagramAPI {
         platform: 'instagram',
         limit: String(limit),
       }
+    );
+  }
+
+  async getConversationParticipants() {
+    return this.request<{ data: Array<Pick<Conversation, 'id' | 'participants'>> }>(
+      `/${this.primaryAccountId()}/conversations`,
+      { fields: 'id,participants', platform: 'instagram', limit: '50' },
+      'GET',
+      undefined,
+      AbortSignal.timeout(3000)
     );
   }
 

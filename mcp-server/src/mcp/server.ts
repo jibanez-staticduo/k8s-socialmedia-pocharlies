@@ -31,6 +31,7 @@ import { DraftService } from '../application/draft.service';
 import { DatabaseRepository } from '../infrastructure/database/repository';
 import {
   actorRequestHeaders,
+  credentialStoreEnabled,
   generateHMACSignature,
   getRequestActor,
 } from '@mcp-socialmedia/shared';
@@ -1206,7 +1207,7 @@ export class MCPServer {
     ) {
       kind = 'localIndex';
     } else if (definition.handler === 'listMessages') {
-      kind = args.channel === 'instagram' ? 'providerQuery' : 'providerSync';
+      kind = args.channel === 'instagram' ? 'localIndex' : 'providerSync';
     } else if (definition.handler === 'resolveTarget') {
       kind = args.channel === 'whatsapp' ? 'providerSync' : 'providerQuery';
     } else {
@@ -1720,7 +1721,9 @@ export class MCPServer {
     const channelName = this.channel(args);
     const accountIdValue = this.account(args);
     const conversationTarget = this.target(args);
-    const source = this.readSource(args, channelName === 'instagram' ? 'provider' : 'index');
+    const pairedInstagram =
+      channelName === 'instagram' && credentialStoreEnabled() && Boolean(getRequestActor().sub);
+    const source = this.readSource(args, pairedInstagram ? 'provider' : 'index');
     if (channelName === 'whatsapp') {
       if (source === 'provider') {
         return this.jsonResponse(
@@ -1764,16 +1767,33 @@ export class MCPServer {
       });
     }
     if (source === 'index') {
-      throw this.canonicalError(
-        'unsupported_capability',
-        'Instagram messages are not available from the local index'
-      );
+      if (pairedInstagram) {
+        throw this.canonicalError(
+          'unsupported_capability',
+          'The Instagram index is unavailable to requests using per-user credentials'
+        );
+      }
+      return this.handleInstagramIndexedMessages({
+        account: accountIdValue,
+        target: conversationTarget,
+        limit: args.limit,
+        before: args.before === undefined ? undefined : String(args.before),
+        after: args.after === undefined ? undefined : String(args.after),
+      });
     }
-    return this.handleInstagramGetConversationMessages({
+    const result = await this.handleInstagramGetConversationMessages({
       account: accountIdValue,
       conversationId: conversationTarget,
       limit: args.limit,
     });
+    return {
+      __canonicalResult: {
+        data: this.legacyResultData(result),
+        meta: {
+          source: { kind: 'providerQuery', asOf: new Date().toISOString(), completeness: 'complete' },
+        },
+      },
+    };
   }
 
   private async canonicalSearchMessages(args: Record<string, any>): Promise<any> {
@@ -6717,6 +6737,85 @@ export class MCPServer {
   private async handleInstagramValidateAccessToken(args: { account: string }) {
     const data = await this.instagramCall('GET', `/api/v1/${args.account}/token/validate`);
     return this.jsonResponse(data);
+  }
+
+  private async handleInstagramIndexedMessages(args: {
+    account: string;
+    target: string;
+    limit?: number;
+    before?: string;
+    after?: string;
+  }) {
+    const accountId = socialAccountId('instagram', args.account);
+    const prefix = `ig_${args.account}_thread_`;
+    const threadId = args.target.startsWith('ig_') ? args.target : prefix + args.target;
+    const providerId = threadId.startsWith(prefix) ? threadId.slice(prefix.length) : null;
+    const scopeParams = [threadId, accountId, providerId, prefix];
+    const params: unknown[] = [...scopeParams];
+    const scope = `WITH matched_threads AS (
+      SELECT id, metadata->>'instagram_conversation_id' AS provider_id
+        FROM conversations
+       WHERE account_id = $2 AND (id = $1 OR metadata->>'instagram_conversation_id' = $3)
+    ), threads AS (
+      SELECT $1::text AS id
+      UNION
+      SELECT id FROM matched_threads
+      UNION
+      SELECT $4::text || provider_id FROM matched_threads WHERE provider_id IS NOT NULL
+    )`;
+    const where = `platform = 'instagram' AND account_id = $2
+      AND conversation_id IN (SELECT id FROM threads)`;
+    const predicates = [where];
+    for (const [cursor, operator] of [[args.before, '<'], [args.after, '>']] as const) {
+      if (!cursor) continue;
+      const timestamp = new Date(cursor);
+      if (Number.isNaN(timestamp.getTime())) {
+        const { rows } = await this.dbClient.query(
+          `${scope} SELECT id, wa_timestamp FROM messages
+           WHERE ${where} AND (wa_message_id = $5 OR id::text = $5) LIMIT 1`,
+          [...scopeParams, cursor]
+        );
+        if (!rows.length) {
+          throw this.canonicalError('invalid_request', `Cursor message not found: ${cursor}`);
+        }
+        params.push(rows[0].wa_timestamp, rows[0].id);
+        predicates.push(`(wa_timestamp, id) ${operator} ($${params.length - 1}, $${params.length})`);
+      } else {
+        params.push(timestamp);
+        predicates.push(`wa_timestamp ${operator} $${params.length}`);
+      }
+    }
+
+    const limit = args.limit ?? 50;
+    params.push(limit);
+    const { rows } = await this.dbClient.query(
+      `${scope} SELECT id, wa_message_id, conversation_id, sender_wa_id, wa_timestamp,
+                       direction, content, message_type, is_forwarded, reply_to_message_id
+        FROM messages WHERE ${predicates.join(' AND ')}
+        ORDER BY wa_timestamp DESC, id DESC LIMIT $${params.length}`,
+      params
+    );
+    return this.jsonResponse({
+      chatId: args.target,
+      order: 'desc',
+      limit,
+      count: rows.length,
+      nextBefore: rows.at(-1)?.wa_message_id ?? null,
+      nextAfter: rows[0]?.wa_message_id ?? null,
+      messages: rows.map(row => ({
+        id: row.id,
+        waMessageId: row.wa_message_id,
+        conversationId: row.conversation_id,
+        sender: row.sender_wa_id,
+        timestamp: row.wa_timestamp,
+        direction: row.direction,
+        content: row.content || null,
+        messageType: row.message_type,
+        isForwarded: row.is_forwarded,
+        replyToWaId: row.reply_to_message_id,
+        attachments: [],
+      })),
+    });
   }
 
   private async handleInstagramGetConversationMessages(args: {

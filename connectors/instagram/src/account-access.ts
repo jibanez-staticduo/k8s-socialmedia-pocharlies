@@ -34,9 +34,14 @@ export function loadConfiguredAccounts(env: NodeJS.ProcessEnv = process.env): Ma
       appId: env[`${prefix}APP_ID`] || env.FACEBOOK_APP_ID || '',
       appSecret: env[`${prefix}APP_SECRET`] || env.FACEBOOK_APP_SECRET || '',
       fbAccessToken: env[`${prefix}FB_ACCESS_TOKEN`] || undefined,
+      instagramUserId: env[`${prefix}INSTAGRAM_USER_ID`] || undefined,
     };
     const secret = typeof matches[0].secretEnv === 'string' ? env[matches[0].secretEnv] || '' : '';
-    accounts.set(name, { name, secret, ready: Boolean(config.accessToken && config.businessAccountId), config });
+    const ready = Boolean(
+      (config.accessToken && (config.businessAccountId || config.instagramUserId)) ||
+      (config.fbAccessToken && config.instagramUserId)
+    );
+    accounts.set(name, { name, secret, ready, config });
   }
   return accounts;
 }
