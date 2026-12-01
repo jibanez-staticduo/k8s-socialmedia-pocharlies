@@ -37,6 +37,7 @@ import {
   TelegramEditApi,
   editOwnTextMessage,
   inboundTextEdit,
+  isOwnMessage,
 } from './message-edit';
 
 const AVATAR_DEADLINE_MS = 20_000;
@@ -191,6 +192,7 @@ export interface TelegramMessage {
   content: string | null;
   messageType:
     | 'TEXT'
+    | 'POLL'
     | 'PHOTO'
     | 'VIDEO'
     | 'AUDIO'
@@ -223,6 +225,15 @@ export interface TelegramMessage {
    * exact bytes and is what a click should send back.
    */
   inlineButtons?: InlineKeyboardButton[][];
+  /**
+   * Poll definition, when messageType is 'POLL'. Telegram stores a poll in
+   * `message.media`, not in `message.text`, so without this the question and
+   * its options would be lost on ingest (the row arrived empty and dgx-messages
+   * showed the generic "Mensaje"). `multiple` is Telegram's multiple-answer
+   * flag; the unified row maps it to `metadata.poll.selectableCount`
+   * (0 = any number, 1 = single) the way the WhatsApp connector does.
+   */
+  poll?: { question: string; options: string[]; multiple: boolean };
 }
 
 export interface InlineKeyboardButton {
@@ -342,6 +353,7 @@ export class TelegramClientWrapper extends EventEmitter {
   private logger: pino.Logger;
   private connected: boolean = false;
   private selfId?: string;
+  private selfIsBot = true;
   private unreadChatsCache: { expiresAtMs: number; value: any[] } | null = null;
   private unreadChatsInflight: Promise<any[]> | null = null;
   // SC-1145 credential-store hooks (see setSessionPersistHook /
@@ -398,6 +410,7 @@ export class TelegramClientWrapper extends EventEmitter {
 
     const me = await this.client.getMe();
     this.selfId = me.id.toString();
+    this.selfIsBot = me.isBot;
     this.connected = true;
     this.logger.info(`Connected to Telegram as ${me.username || me.firstName} (id=${this.selfId})`);
     this.emit('connected');
@@ -505,6 +518,7 @@ export class TelegramClientWrapper extends EventEmitter {
 
       let messageType: TelegramMessage['messageType'] = 'TEXT';
       const attachments: TelegramMessage['attachments'] = [];
+      let poll: TelegramMessage['poll'] | undefined;
 
       if (media) {
         switch (media.type) {
@@ -563,11 +577,20 @@ export class TelegramClientWrapper extends EventEmitter {
           case 'contact':
             messageType = 'CONTACT';
             break;
+          case 'poll': {
+            messageType = 'POLL';
+            poll = {
+              question: media.question,
+              options: media.answers.map(answer => answer.text),
+              multiple: media.isMultiple,
+            };
+            break;
+          }
         }
       }
 
       const senderId = sender ? sender.id.toString() : '';
-      const isOutbound = message.isOutgoing;
+      const isOutbound = isOwnMessage(message, this.selfId);
       const senderUser = sender && sender.type === 'user' ? sender : undefined;
 
       return {
@@ -577,9 +600,10 @@ export class TelegramClientWrapper extends EventEmitter {
         senderTelegramId: senderId,
         senderUsername: senderUser?.username || undefined,
         senderFirstName: senderUser?.firstName || undefined,
-        content: message.text || null,
+        content: poll ? poll.question : message.text || null,
         messageType,
         attachments: attachments.length > 0 ? attachments : undefined,
+        ...(poll ? { poll } : {}),
         isForwarded: !!message.forward,
         replyToMessageId: message.replyToMessage?.id?.toString(),
         topicId: message.replyToMessage?.threadId?.toString(),
@@ -796,6 +820,117 @@ export class TelegramClientWrapper extends EventEmitter {
     }, mediaDeadlineMs());
   }
 
+  private async actionMessage(
+    client: TelegramClient,
+    chat: string | number,
+    id: number
+  ): Promise<Message> {
+    const [message] = await client.getMessages(chat, [id]);
+    if (
+      !message ||
+      message.isService ||
+      message.id !== id ||
+      String(message.chat.id) !== String(chat)
+    ) {
+      throw new MessageMutationError('Message unavailable', 404, 'message_unavailable');
+    }
+    return message;
+  }
+
+  async messageActions(chatId: string, messageId: number) {
+    if (!this.connected)
+      throw new MessageMutationError('Not connected to Telegram', 503, 'disconnected');
+    return withDownloadDeadline(async signal => {
+      const client = telegramReadClient(this.client.withParams({ abortSignal: signal }), signal);
+      const message = await this.actionMessage(client, toMtcutePeer(chatId), messageId);
+      const chat = message.chat;
+      const pinnable =
+        chat.type === 'user' ||
+        chat.isCreator ||
+        (chat.chatType === 'channel'
+          ? chat.adminRights?.editMessages === true
+          : chat.adminRights?.pinMessages === true ||
+            (chat.permissions?.canPinMessages ?? chat.defaultPermissions?.canPinMessages ?? false));
+      return {
+        pinned: Boolean(message.isPinned),
+        pinnable,
+        reportable: !this.selfIsBot && !isOwnMessage(message, this.selfId),
+        ...(chat.type === 'chat' && (chat.chatType === 'supergroup' || chat.chatType === 'channel')
+          ? { link: message.link }
+          : {}),
+      };
+    });
+  }
+
+  async messagePin(chatId: string, messageId: number, wanted: boolean): Promise<boolean> {
+    if (!this.connected)
+      throw new MessageMutationError('Not connected to Telegram', 503, 'disconnected');
+    return withDownloadDeadline(async signal => {
+      const client = this.client.withParams({ abortSignal: signal });
+      const chat = toMtcutePeer(chatId);
+      const read = async () =>
+        Boolean((await this.actionMessage(client, chat, messageId)).isPinned);
+      if ((await read()) === wanted) return wanted;
+      const target = { chatId: chat, message: messageId };
+      try {
+        if (wanted) await client.pinMessage({ ...target, bothSides: true });
+        else await client.unpinMessage(target);
+      } catch (e) {
+        if (tl.RpcError.is(e) && (e.code === 403 || e.text === 'CHAT_ADMIN_REQUIRED')) {
+          throw new MessageMutationError(
+            'Telegram did not allow changing this pin',
+            403,
+            'action_forbidden',
+            e.text
+          );
+        }
+        throw e;
+      }
+      return read();
+    });
+  }
+
+  async reportMessage(chatId: string, messageId: number, option: Uint8Array, comment: string) {
+    if (!this.connected)
+      throw new MessageMutationError('Not connected to Telegram', 503, 'disconnected');
+    if (this.selfIsBot)
+      throw new MessageMutationError('Bots cannot report messages', 403, 'action_forbidden');
+    return withDownloadDeadline(async signal => {
+      const client = this.client.withParams({
+        abortSignal: signal,
+        maxRetryCount: 0,
+        floodSleepThreshold: 0,
+        throw503: true,
+      });
+      const chat = toMtcutePeer(chatId);
+      const message = await this.actionMessage(client, chat, messageId);
+      if (isOwnMessage(message, this.selfId))
+        throw new MessageMutationError('Cannot report your own message', 403, 'action_forbidden');
+      const result = await client.call({
+        _: 'messages.report',
+        peer: await client.resolvePeer(chat),
+        id: [messageId],
+        option,
+        message: comment,
+      });
+      if (result._ === 'reportResultReported') return { step: 'reported' } as const;
+      if (result._ === 'reportResultAddComment')
+        return {
+          step: 'comment',
+          optional: Boolean(result.optional),
+          option: Buffer.from(result.option).toString('base64url'),
+        } as const;
+      return {
+        step: 'reason',
+        title: result.title,
+        options: result.options.map(o => ({
+          text: o.text,
+          option: Buffer.from(o.option).toString('base64url'),
+        })),
+      } as const;
+    });
+  }
+
   /**
    * Get session string for persistence
    */
@@ -906,6 +1041,42 @@ export class TelegramClientWrapper extends EventEmitter {
         username: u.username || null,
         isBot: u.isBot,
       };
+    });
+  }
+
+  /**
+   * Bot commands visible to this session. The full chat includes the bot peers,
+   * so no member-list permission or membership pagination is needed.
+   */
+  async getBotCommands(
+    chatId: string
+  ): Promise<{ command: string; description: string; bot: string }[]> {
+    if (!this.connected) throw new Error('Not connected');
+    return withDownloadDeadline(async signal => {
+      const client = telegramReadClient(this.client.withParams({ abortSignal: signal }), signal);
+      const chat = toMtcutePeer(chatId);
+      if (Number(chat) > 0) {
+        const { full, username, id } = await client.getFullUser(chat);
+        const bot = username ?? String(id);
+        return (full.botInfo?.commands ?? []).map(({ command, description }) => ({
+          command,
+          description,
+          bot,
+        }));
+      }
+      const { full, peers } = await client.getFullChat(chat);
+      // The 0.29 FullChat.botInfo accessor reads channelFull only. The raw
+      // field is also optional on chatFull, for legacy groups.
+      return (full.botInfo ?? []).flatMap(info => {
+        if (info.userId === undefined) return [];
+        const user = peers.users.get(info.userId);
+        const bot = (user?._ === 'user' && user.username) || String(info.userId);
+        return (info.commands ?? []).map(({ command, description }) => ({
+          command,
+          description,
+          bot,
+        }));
+      });
     });
   }
 
@@ -1261,6 +1432,7 @@ export class TelegramClientWrapper extends EventEmitter {
 
   private editApi(): TelegramEditApi {
     return {
+      selfId: this.selfId,
       getMessages: (chatId, messageIds) => this.client.getMessages(chatId, messageIds),
       editMessage: params => this.client.editMessage(params),
     };

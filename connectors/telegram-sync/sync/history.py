@@ -18,7 +18,7 @@ import time
 
 import asyncpg
 
-from sync import db, mapping, media_download, avatar_sync
+from sync import avatar_sync, bot_commands, db, mapping, media_download
 from sync.connector_client import ConnectorClient, is_throttled, retry_after
 
 logger = logging.getLogger(__name__)
@@ -162,6 +162,14 @@ async def run(pool: asyncpg.Pool, connector: ConnectorClient) -> None:
                 except Exception as e:
                     logger.error("Error importing chat %s: %s", dialog.get("name"), e)
                 await asyncio.sleep(DELAY_BETWEEN_CHATS)
+
+            for dialog in dialogs:
+                try:
+                    await bot_commands.sync_bot_commands(connector, pool, dialog)
+                except Exception as e:
+                    logger.warning("Bot commands sync failed for chat %s: %s", dialog.get("id"), e)
+                    if is_throttled(e):
+                        break
 
             if avatars_done:
                 logger.info("Backfilled %s conversation avatars this cycle", avatars_done)

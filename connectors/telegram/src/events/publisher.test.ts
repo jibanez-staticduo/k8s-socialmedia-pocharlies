@@ -242,8 +242,15 @@ test('publisher re-attaches when NATS comes up after startup (the CrashLoop scen
   assert.equal(publisher.isConnected(), true, 'readiness must flip to connected');
 
   // 4) The re-attached connection really publishes.
-  publisher.publishMessageReceived(sampleEvent('m-after-reconnect'));
+  const poll = { question: 'Choose a snack', options: ['Chips', 'Nuts'], multiple: true };
+  publisher.publishMessageReceived({
+    ...sampleEvent('m-after-reconnect'),
+    content: poll.question,
+    messageType: 'POLL',
+    poll,
+  });
   await new Promise<void>(resolve => setTimeout(resolve, 200));
+  assert.ok(stub.text().includes(`"poll":${JSON.stringify(poll)}`));
   assert.ok(
     stub.text().includes('PUB telegram.MessageReceived'),
     'a PUB frame for the event must reach the server after re-attach'

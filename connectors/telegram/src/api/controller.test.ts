@@ -9,9 +9,8 @@ import { TelegramClientWrapper, TelegramMessageEdit } from '../telegram-client';
 import type { EditableMessage } from '../message-edit';
 
 /**
- * POST /api/v1/messages/edit of the house Telegram connector, end to end
- * through the real TelegramClientWrapper with a fake mtcute client behind it
- * (the wrapper is what dedupes our edit against Telegram's echo).
+ * End-to-end tests for message edits and actions in the house Telegram connector,
+ * using the real TelegramClientWrapper with a fake mtcute client.
  */
 
 const SECRET = 'test-connector-secret';
@@ -36,6 +35,63 @@ function stored(overrides: Partial<EditableMessage> = {}): EditableMessage {
 
 class FakeMtcute {
   message: EditableMessage | null = stored();
+  pinned = false;
+  pinCalls: Array<{ chatId: number; message: number; bothSides?: boolean }> = [];
+  reportCalls: Array<{
+    _: string;
+    peer: number;
+    id: number[];
+    option: Uint8Array;
+    message: string;
+  }> = [];
+  withParams() {
+    return this;
+  }
+  async resolvePeer(chatId: number) {
+    return chatId;
+  }
+  groupBots: Array<{
+    userId: number;
+    commands: Array<{ command: string; description: string }>;
+  }> = [];
+  privateBotCommands?: Array<{ command: string; description: string }>;
+  async getFullChat() {
+    return {
+      full: { botInfo: this.groupBots },
+      peers: { users: new Map([[42, { _: 'user', username: 'test_bot' }]]) },
+    };
+  }
+  async getFullUser(chatId: number) {
+    return {
+      id: chatId,
+      username: 'test_bot',
+      full: { botInfo: this.privateBotCommands && { commands: this.privateBotCommands } },
+    };
+  }
+  async pinMessage(target: { chatId: number; message: number; bothSides: boolean }) {
+    this.pinCalls.push(target);
+    this.pinned = true;
+  }
+  async unpinMessage(target: { chatId: number; message: number }) {
+    this.pinCalls.push(target);
+    this.pinned = false;
+  }
+  async call(request: FakeMtcute['reportCalls'][number]) {
+    this.reportCalls.push(request);
+    if (request.option.length === 0)
+      return {
+        _: 'reportResultChooseOption',
+        title: 'Motivo',
+        options: [{ text: 'Spam', option: Buffer.from('reason') }],
+      };
+    if (Buffer.from(request.option).toString() === 'reason')
+      return {
+        _: 'reportResultAddComment',
+        optional: false,
+        option: Buffer.from('comment'),
+      };
+    return { _: 'reportResultReported' };
+  }
   editError: Error | null = null;
   edits: Array<{ chatId: unknown; message: number; text: string }> = [];
   sends = 0;
@@ -43,7 +99,14 @@ class FakeMtcute {
   onEditMessage = { add: (fn: (m: EditableMessage) => unknown) => this.editHandlers.push(fn) };
 
   async getMessages() {
-    return [this.message];
+    return [
+      this.message && {
+        ...this.message,
+        chat: { ...this.message.chat, type: 'chat', chatType: 'supergroup', isCreator: true },
+        isPinned: this.pinned,
+        link: 'https://t.me/c/1234567890/42',
+      },
+    ];
   }
 
   async editMessage(params: { chatId: unknown; message: number; text: string }) {
@@ -85,8 +148,15 @@ afterEach(async () => {
   delete process.env.EMERGENCY_DISABLE_SENDING;
 });
 
-async function serve(fake = new FakeMtcute(), options: { connected?: boolean } = {}) {
+async function serve(
+  fake = new FakeMtcute(),
+  options: { connected?: boolean; bot?: boolean; selfId?: number } = {}
+) {
   const wrapper = wrapperWith(fake, options.connected ?? true);
+  Object.assign(wrapper, {
+    selfIsBot: options.bot ?? false,
+    selfId: String(options.selfId ?? 777),
+  });
   const published: TelegramMessageEdit[] = [];
   const inbound: TelegramMessageEdit[] = [];
   wrapper.on('messageEdited', (e: TelegramMessageEdit) => inbound.push(e));
@@ -126,6 +196,121 @@ async function post(base: string, body: unknown) {
   const res = await fetch(`${base}/messages/edit`, signed(body));
   return { status: res.status, body: (await res.json()) as Record<string, any> };
 }
+
+test('bot commands use signed, account-local chat lookups and camelCase botInfo', async () => {
+  const { base, fake } = await serve();
+  const get = (id: number | string) =>
+    fetch(`${base}/chats/${id}/bot-commands`, { headers: signed({}).headers });
+  assert.equal((await fetch(`${base}/chats/${CHAT}/bot-commands`)).status, 401);
+  assert.equal((await get('professional:42')).status, 400);
+  assert.deepEqual(await (await get(42)).json(), { commands: [] });
+  fake.privateBotCommands = [{ command: 'status', description: 'Status' }];
+  assert.deepEqual(await (await get(42)).json(), {
+    commands: [{ command: 'status', description: 'Status', bot: 'test_bot' }],
+  });
+  fake.groupBots = [
+    { userId: 42, commands: [{ command: 'arm', description: 'Arm' }] },
+    { userId: 43, commands: [{ command: 'help', description: '' }] },
+  ];
+  assert.deepEqual(await (await get(CHAT)).json(), {
+    commands: [
+      { command: 'arm', description: 'Arm', bot: 'test_bot' },
+      { command: 'help', description: '', bot: '43' },
+    ],
+  });
+  const { base: offline } = await serve(undefined, { connected: false });
+  assert.equal(
+    (await fetch(`${offline}/chats/42/bot-commands`, { headers: signed({}).headers })).status,
+    503
+  );
+});
+
+test('a Saved Messages action uses the identity of its connector session', async () => {
+  const owner = 777;
+  const fake = new FakeMtcute();
+  fake.message = stored({ chat: { id: owner }, isOutgoing: false });
+  const { base } = await serve(fake, { selfId: owner });
+  const actions = async (endpoint: string) => {
+    const response = await fetch(`${endpoint}/messages/${owner}/42/actions`, {
+      headers: signed({}).headers,
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()) as { reportable: boolean };
+  };
+  assert.equal((await actions(base)).reportable, false);
+  assert.equal((await fetch(`${base}/messages/${owner}/42/report`, signed({}))).status, 403);
+  assert.deepEqual(fake.reportCalls, []);
+  const other = await serve(fake, { selfId: 778 });
+  assert.equal((await actions(other.base)).reportable, true);
+});
+
+test('message actions reject a result belonging to another chat before touching Telegram', async () => {
+  const { base, fake } = await serve();
+  fake.message = stored({ chat: { id: 777 }, isOutgoing: false });
+  const url = `${base}/messages/${CHAT}/42`;
+  assert.equal((await fetch(`${url}/actions`, { headers: signed({}).headers })).status, 404);
+  assert.equal((await fetch(`${url}/pin`, signed({ pin: true }))).status, 404);
+  assert.equal((await fetch(`${url}/report`, signed({}))).status, 404);
+  assert.deepEqual(fake.pinCalls, []);
+  assert.deepEqual(fake.reportCalls, []);
+});
+
+test('lee, fija y desfija el mensaje sin repetir el mismo cambio', async () => {
+  const { base, fake } = await serve();
+  const url = `${base}/messages/${CHAT}/42`;
+  const read = () => fetch(`${url}/actions`, { method: 'GET', headers: signed({}).headers });
+  const pin = (value: unknown) => fetch(`${url}/pin`, signed({ pin: value }));
+  assert.deepEqual(await (await read()).json(), {
+    pinned: false,
+    pinnable: true,
+    reportable: false,
+    link: 'https://t.me/c/1234567890/42',
+  });
+  assert.equal((await fetch(`${url}/pin`, { method: 'POST' })).ok, false);
+  assert.equal((await pin('true')).status, 400);
+  assert.equal(fake.pinCalls.length, 0);
+  for (const value of [true, true, false])
+    assert.deepEqual(await (await pin(value)).json(), { pinned: value });
+  assert.deepEqual(fake.pinCalls, [
+    { chatId: CHAT, message: 42, bothSides: true },
+    { chatId: CHAT, message: 42 },
+  ]);
+  fake.message = stored({ chat: { id: -1009999999999 } });
+  assert.equal((await pin(true)).status, 404);
+  assert.equal(fake.pinCalls.length, 2);
+});
+
+test('reporta solo mensajes recibidos y sigue las opciones opacas de Telegram', async () => {
+  const { base, fake } = await serve();
+  const url = `${base}/messages/${CHAT}/42/report`;
+  assert.equal((await fetch(url, signed({}))).status, 403);
+  assert.equal(fake.reportCalls.length, 0);
+  fake.message = stored({ isOutgoing: false });
+  const reason = (await (await fetch(url, signed({}))).json()) as {
+    step: string;
+    options: Array<{ option: string }>;
+  };
+  assert.equal(reason.step, 'reason');
+  const comment = (await (
+    await fetch(url, signed({ option: reason.options[0].option }))
+  ).json()) as { step: string; option: string };
+  assert.equal(comment.step, 'comment');
+  assert.deepEqual(
+    await (await fetch(url, signed({ option: comment.option, comment: 'prueba' }))).json(),
+    { step: 'reported' }
+  );
+  assert.deepEqual(
+    fake.reportCalls.map(r => [r._, r.peer, r.id, Buffer.from(r.option).toString(), r.message]),
+    [
+      ['messages.report', CHAT, [42], '', ''],
+      ['messages.report', CHAT, [42], 'reason', ''],
+      ['messages.report', CHAT, [42], 'comment', 'prueba'],
+    ]
+  );
+  const bot = await serve(fake, { bot: true });
+  assert.equal((await fetch(`${bot.base}/messages/${CHAT}/42/report`, signed({}))).status, 403);
+  assert.equal(fake.reportCalls.length, 3);
+});
 
 const EDIT = { chatId: String(CHAT), messageId: 42, content: 'texto nuevo', actor: 'dani' };
 

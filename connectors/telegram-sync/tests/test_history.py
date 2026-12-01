@@ -69,6 +69,31 @@ def run(connector):
     asyncio.run(history.import_chat(connector, object(), {"id": "7"}))
 
 
+def test_bot_commands_throttle_is_deferred_until_after_history(monkeypatch):
+    dialogs = [{"id": "7"}, {"id": "8"}]
+    connector = AsyncMock()
+    connector.get_dialogs.return_value = dialogs
+    imported = AsyncMock()
+    commands = AsyncMock(side_effect=throttled())
+    pool = object()
+
+    async def end_after_cycle(seconds):
+        if seconds == history.CATCHUP_INTERVAL:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(history, "import_chat", imported)
+    monkeypatch.setattr(history.avatar_sync, "sync_dialog_state", AsyncMock())
+    monkeypatch.setattr(history.bot_commands, "sync_bot_commands", commands)
+    monkeypatch.setattr(history.asyncio, "sleep", end_after_cycle)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(history.run(pool, connector))
+
+    assert [call.args[2] for call in imported.await_args_list] == dialogs
+    commands.assert_awaited_once_with(connector, pool, dialogs[0])
+    assert all(call.args[1] is pool for call in imported.await_args_list)
+
+
 def test_200_429_200_retries_identical_page_with_retry_after_and_jitter(storage, monkeypatch):
     connector = AsyncMock()
     connector.get_messages.side_effect = [[message(4), message(3)], throttled(),
