@@ -118,6 +118,27 @@ test('media and photo downloads preserve successful data and genuine absence', a
   assert.equal(await empty.downloadPeerPhoto('123'), null);
 });
 
+test('Telegram profile photo listing resolves the user and skips animated photos', async () => {
+  const peer = { inputPeer: { _: 'inputPeerUser', userId: 123 } };
+  const photos = [{ isAnimatedAvatar: true }, { isAnimatedAvatar: false }];
+  const client = wrapper({
+    getPeer: async (id: number) => {
+      assert.equal(id, 123);
+      return peer;
+    },
+    getProfilePhotos: async (resolved: unknown, options: { limit: number }) => {
+      assert.equal(resolved, peer);
+      assert.equal(options.limit, 5);
+      return photos;
+    },
+    downloadAsBuffer: async (photo: unknown) => {
+      assert.equal(photo, photos[1]);
+      return Uint8Array.from([1, 2]);
+    },
+  });
+  assert.deepEqual(await client.downloadPeerPhotos('123', 5), [Buffer.from([1, 2])]);
+});
+
 test('download HTTP routes return 504/502 for failures and preserve 200/404', async () => {
   const secret = 'test-download-secret';
   const client = wrapper({});
@@ -157,6 +178,20 @@ test('download HTTP routes return 504/502 for failures and preserve 200/404', as
       };
       client.downloadMedia = download;
       client.downloadPeerPhoto = download;
+      client.downloadPeerPhotos = async (_peer, limit) => {
+        assert.equal(limit, 10);
+        const photo = await download();
+        return photo ? [photo] : [];
+      };
+      const photoTimestamp = Math.floor(Date.now() / 1000);
+      const multiple = await fetch(`${base}/peers/123/photos?limit=999`, { headers: {
+        'x-connector-timestamp': String(photoTimestamp),
+        'x-connector-signature': generateHMACSignature({}, photoTimestamp, secret),
+      } });
+      assert.equal(multiple.status, result === 'timeout' ? 504 : result === 'upstream' ? 502 : result === 'absent' ? 404 : 200);
+      if (result === 'success') assert.deepEqual(await multiple.json(), {
+        photos: [{ data: 'AQI=', size: 2 }], contentType: 'image/jpeg',
+      });
       for (const route of ['/messages/media/123/1', '/peers/123/photo']) {
         const timestamp = Math.floor(Date.now() / 1000);
         const response = await fetch(`${base}${route}`, { headers: {

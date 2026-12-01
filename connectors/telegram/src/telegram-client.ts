@@ -1455,6 +1455,30 @@ export class TelegramClientWrapper extends EventEmitter {
     });
   }
 
+  /** Download the user's recent still profile photos under one deadline. */
+  async downloadPeerPhotos(peerId: string, limit: number): Promise<Buffer[]> {
+    if (!this.connected) throw new Error('Not connected');
+    return withDownloadDeadline(async signal => {
+      const client = telegramReadClient(this.client.withParams({ abortSignal: signal }), signal);
+      const peer = await client.getPeer(toMtcutePeer(peerId));
+      signal.throwIfAborted();
+      const photos = await client.getProfilePhotos(peer, { limit });
+      const buffers: Buffer[] = [];
+      for (const photo of photos) {
+        signal.throwIfAborted();
+        if (photo.isAnimatedAvatar) continue;
+        try {
+          const bytes = await client.downloadAsBuffer(photo, { abortSignal: signal });
+          if (bytes.length) buffers.push(Buffer.from(bytes));
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!(error instanceof MtArgumentError) && !(error instanceof MtUnsupportedError)) throw error;
+        }
+      }
+      return buffers;
+    });
+  }
+
   /**
    * Resolve a media reference to something mtcute can upload.
    *
