@@ -76,7 +76,9 @@ allowBuilds:
 #   <cstoken> = HMAC-SHA256(salt, recipientLid), like WA Web and whatsmeow.
 patchedDependencies:
   '@whiskeysockets/baileys@7.0.0-rc13': patches/@whiskeysockets__baileys@7.0.0-rc13.patch
+  # The fixed decoder exports an ESM default. query-string 7 calls it from CommonJS.
+  query-string@7.1.3: patches/query-string@7.1.3.patch
 
 # Service Docker builds include only their own workspace packages, so the
-# patch is unused in images that do not pull Baileys.
+# patches can be unused in images that do not pull the affected packages.
 allowUnusedPatches: true

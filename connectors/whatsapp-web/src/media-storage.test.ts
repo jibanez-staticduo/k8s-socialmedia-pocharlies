@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import * as MinIO from 'minio';
 import { fetchMedia, parseStorageRef, uploadMedia } from './media-storage';
+
+test('MinIO query parsing works with the updated URI decoder', () => {
+  const requireFromTest = createRequire(import.meta.url);
+  const requireFromMinio = createRequire(requireFromTest.resolve('minio'));
+  const { parse } = requireFromMinio('query-string') as {
+    parse(query: string): Record<string, string>;
+  };
+  assert.equal(parse('name=caf%C3%A9').name, 'caf\u00e9');
+});
 
 for (const fileName of ['qa-ascii.jpg', 'qa-prueba-\u00e1.jpg', 'qa-\ud83d\udcf7.jpg']) {
   test(`media upload uses ASCII headers for ${JSON.stringify(fileName)}`, async (t) => {
