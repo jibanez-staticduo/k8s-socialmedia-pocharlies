@@ -1154,9 +1154,12 @@ contracts:
     account app secret; absent or invalid signatures return 401, unknown or conflicting
     recipients 403, and missing account credentials 503 before event publication.
     Outbound DM echoes validate the sender against the routed account. DM events
-    use the peer-first thread key and may include the peer username from Graph
-    conversation participants. INSTAGRAM_<NAME>_INSTAGRAM_USER_ID pins the
-    account for webhook routing and Facebook Graph calls with shared system tokens.
+    use the peer-first thread key. NATS events may include the peer username and
+    peerAvatarUrl with its observation time from Graph participants. Attachment-only DMs publish a readable
+    text preview with attachmentPreview=true. Ingestion stores the peer photo in
+    existing object storage and writes its reference to the scoped conversation.
+    INSTAGRAM_<NAME>_INSTAGRAM_USER_ID pins the account for webhook routing and
+    Facebook Graph calls with shared system tokens.
     GET retains hub.mode=subscribe, hub.verify_token and hub.challenge verification.'
 - id: http.instagram-connector.health.v1
   kind: http-route
@@ -2452,6 +2455,9 @@ contracts:
     does not replace it. Outside the gate on purpose: GET /health
     (http.instagram-connector.health.v1), /webhook
     (http.instagram-connector.webhook.v1) and /oauth/instagram/callback.
+    GET /api/v1/:account/conversations?index=true is the authenticated account backfill
+    view. It adds ownId and ownAliases for canonical DM keys and requests the peer
+    photo and message attachment metadata from Graph.
     Consumers: mcp-server (instagramCall, connectorCall, jobs/instagram-backfill.ts);
     the Synapse messaging adapter (services/synapse-adapter-messaging,
     channels/instagram.py) for POST /:account/messages/send and

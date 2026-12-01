@@ -34,6 +34,18 @@ export function parseStorageRefValue(ref: string, legacyBucket: string): Storage
   return { bucket: legacyBucket, key: ref, legacy: true };
 }
 
+export function storageFromEnv(): MinIOClient | undefined {
+  const env = process.env;
+  const endpoint = env.MINIO_ENDPOINT || env.S3_ENDPOINT;
+  const accessKey = env.MINIO_ACCESS_KEY || env.AWS_ACCESS_KEY_ID;
+  const secretKey = env.MINIO_SECRET_KEY || env.AWS_SECRET_ACCESS_KEY;
+  if (!endpoint || !accessKey || !secretKey) return undefined;
+  return new MinIOClient(
+    endpoint, accessKey, secretKey, env.MINIO_BUCKET || 'socialmedia-media',
+    env.MINIO_USE_SSL?.toLowerCase() === 'true', env.MINIO_CA_CERT
+  );
+}
+
 export class MinIOClient {
   private client: MinIO.Client;
   private legacyClient: MinIO.Client;
@@ -67,7 +79,7 @@ export class MinIOClient {
     };
 
     // Add custom CA certificate for TLS verification if provided
-    if (useSSL && caCertPath) {
+    if (parsed.useSSL && caCertPath) {
       const ca = fs.readFileSync(caCertPath, 'utf-8');
       clientOptions.transportAgent = new https.Agent({
         ca: ca,

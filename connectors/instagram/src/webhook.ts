@@ -5,7 +5,7 @@
 
 import { Router, Request, RequestHandler, Response } from 'express';
 import pino from 'pino';
-import { verifyMetaSignature } from '@mcp-socialmedia/shared';
+import { dmConversationId, instagramAttachmentPreview, verifyMetaSignature } from '@mcp-socialmedia/shared';
 
 const logger = pino({
   transport: { target: 'pino-pretty', options: { colorize: true } },
@@ -16,12 +16,15 @@ export interface WebhookEvent {
   senderId: string;
   senderUsername?: string;
   peerUsername?: string;
+  peerAvatarUrl?: string;
+  peerAvatarObservedAt?: string;
   direction?: 'INBOUND' | 'OUTBOUND';
   peerId?: string;
   providerConversationId?: string;
   conversationId?: string;
   messageId?: string;
   text?: string;
+  attachmentPreview?: boolean;
   mediaId?: string;
   timestamp: string;
   raw: unknown;
@@ -54,11 +57,6 @@ export function isOutboundDm(
   );
 }
 
-/** Match the peer-first key used for existing inbound DM rows. */
-export function dmConversationId(peerId: string, ownId: string): string | undefined {
-  return peerId && ownId ? `${peerId}-${ownId}` : undefined;
-}
-
 function dmEvent(value: MessagingEvent, outbound: boolean, ownId?: string): WebhookEvent {
   const senderId = value.sender?.id || '';
   const recipientId = value.recipient?.id || '';
@@ -71,7 +69,8 @@ function dmEvent(value: MessagingEvent, outbound: boolean, ownId?: string): Webh
     peerId,
     conversationId: dmConversationId(peerId, ownId || (outbound ? senderId : recipientId)),
     messageId: value.message?.mid,
-    text: value.message?.text || (attachment ? `[${attachment.type || 'attachment'}]` : undefined),
+    text: value.message?.text || (attachment ? instagramAttachmentPreview(attachment.type) : undefined),
+    attachmentPreview: Boolean(attachment && !value.message?.text),
     timestamp: webhookTimestampToIso(value.timestamp),
     raw: value,
   };

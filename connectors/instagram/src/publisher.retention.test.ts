@@ -135,6 +135,8 @@ test('outbound Instagram DM publishes its peer and direction on the sent subject
       direction: 'OUTBOUND',
       peerId: '4000',
       peerUsername: 'customer',
+      peerAvatarUrl: 'https://cdninstagram.com/example.jpg',
+      attachmentPreview: true,
       providerConversationId: 'provider-id',
     });
     await waitFor(() => stub.messages.length === 1, 5000, 'sent event');
@@ -143,6 +145,8 @@ test('outbound Instagram DM publishes its peer and direction on the sent subject
     assert.equal(payload.direction, 'OUTBOUND');
     assert.equal(payload.peerId, '4000');
     assert.equal(payload.peerUsername, 'customer');
+    assert.equal(payload.peerAvatarUrl, 'https://cdninstagram.com/example.jpg');
+    assert.equal(payload.attachmentPreview, true);
     assert.equal(payload.providerConversationId, 'provider-id');
   } finally {
     await publisher.disconnect();

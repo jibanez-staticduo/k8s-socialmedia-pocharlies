@@ -8,9 +8,12 @@
  * 5-MCP split happens, this code moves to mcps/instagram/ and shares a
  * `@mcp-socialmedia/core` repository with the others.
  */
+import { createHash } from 'node:crypto';
 import { Pool } from 'pg';
 import { requireAccount } from '../domain/account-registry';
 import pino from 'pino';
+import type { MinIOClient } from '../infrastructure/storage/minio-client';
+import { downloadInstagramAvatar } from '../infrastructure/storage/instagram-avatar';
 
 export interface InstagramEvent {
   platform: 'instagram';
@@ -20,6 +23,9 @@ export interface InstagramEvent {
   senderUsername?: string;
   peerId?: string;
   peerUsername?: string;
+  peerAvatarUrl?: string;
+  peerAvatarObservedAt?: string;
+  attachmentPreview?: boolean;
   providerConversationId?: string;
   direction?: 'INBOUND' | 'OUTBOUND';
   conversationId?: string;
@@ -33,7 +39,14 @@ export class InstagramIngestionService {
   private dbClient: Pool;
   private logger: pino.Logger;
 
-  constructor(dbClient: Pool) {
+  private avatarCache = new Map<string, { ref: string; expiresAt: number }>();
+  private avatarUploads = new Map<string, Promise<string | undefined>>();
+
+  constructor(
+    dbClient: Pool,
+    private storage?: Pick<MinIOClient, 'uploadFile'>,
+    private downloadAvatar = downloadInstagramAvatar
+  ) {
     this.dbClient = dbClient;
     this.logger = pino({
       transport: { target: 'pino-pretty', options: { colorize: true } },
@@ -117,6 +130,9 @@ export class InstagramIngestionService {
         instagram_media_id: event.mediaId || null,
         instagram_sender_id: event.senderId,
         instagram_sender_username: event.senderUsername || null,
+        ...(event.eventType === 'dm' && typeof event.attachmentPreview === 'boolean'
+          ? { instagram_attachment_preview: event.attachmentPreview }
+          : {}),
       };
       const conversationMetadata = event.eventType === 'dm' && event.providerConversationId
         ? JSON.stringify({ instagram_conversation_id: event.providerConversationId })
@@ -163,7 +179,17 @@ export class InstagramIngestionService {
            wa_message_id, conversation_id, sender_wa_id, wa_timestamp,
            direction, content, message_type, is_forwarded, platform, metadata, account
          ) VALUES ($1, $2, $3, $4, $9, $5, $6, false, 'instagram', $7, $8)
-         ON CONFLICT (wa_message_id) DO NOTHING`,
+         ON CONFLICT (wa_message_id) DO UPDATE SET
+           content = EXCLUDED.content,
+           metadata = COALESCE(messages.metadata, '{}'::jsonb) ||
+                      '{"instagram_attachment_preview":true}'::jsonb
+         WHERE EXCLUDED.metadata @> '{"instagram_attachment_preview":true}'::jsonb
+           AND messages.platform = EXCLUDED.platform
+           AND messages.account_id = EXCLUDED.account_id
+           AND (messages.conversation_id = EXCLUDED.conversation_id OR messages.conversation_id = $10)
+           AND messages.is_edited IS NOT TRUE AND messages.is_deleted IS NOT TRUE
+           AND messages.deleted_at IS NULL
+           AND (messages.content IS NULL OR messages.content = '')`,
         [
           waMessageId,
           convId,
@@ -174,17 +200,75 @@ export class InstagramIngestionService {
           JSON.stringify(metadata),
           account,
           outbound ? 'OUTBOUND' : 'INBOUND',
+          event.providerConversationId ? `ig_${event.account}_thread_${event.providerConversationId}` : null,
         ]
       );
 
       if ((result.rowCount || 0) > 0) {
         this.logger.info(`IG ${event.eventType} stored: ${waMessageId} (${event.account})`);
       }
+      if (event.eventType === 'dm' && event.peerId && event.conversationId && event.peerAvatarUrl) {
+        const observedAt = event.peerAvatarObservedAt ? new Date(event.peerAvatarObservedAt) : ts;
+        if (Number.isFinite(observedAt.getTime())) {
+          await this.updateAvatar(convId, `instagram:${event.account}`, event.peerAvatarUrl, observedAt);
+        }
+      }
     } catch (error) {
       this.logger.error(`Failed to ingest IG event: ${error}`);
       // Fail the caller: the NAS event pipeline retries on rejection, and a
       // swallowed error here used to drop the message without a trace.
       throw error;
+    }
+  }
+
+  private async updateAvatar(convId: string, accountId: string, source: string, observedAt: Date) {
+    try {
+      const ref = await this.storeAvatar(convId, accountId, source);
+      if (!ref) return;
+      await this.dbClient.query(
+        `UPDATE conversations
+            SET avatar_url = $3,
+                metadata = COALESCE(metadata, '{}'::jsonb) ||
+                           jsonb_build_object('instagram_avatar_observed_at', $4::text),
+                updated_at = now()
+          WHERE id = $1 AND account_id = $2
+            AND (metadata->>'instagram_avatar_observed_at' IS NULL
+                 OR metadata->>'instagram_avatar_observed_at' < $4::text)`,
+        [convId, accountId, ref, observedAt.toISOString()]
+      );
+    } catch {
+      this.logger.warn({ accountId }, 'Instagram peer avatar copy failed');
+    }
+  }
+
+  private async storeAvatar(convId: string, accountId: string, source: string) {
+    const storage = this.storage;
+    if (!storage || typeof source !== 'string' || source.length > 4096) return undefined;
+    const thread = createHash('sha256').update(accountId).update('\0').update(convId).digest('hex');
+    const key = createHash('sha256').update(thread).update(source).digest('hex');
+    const cached = this.avatarCache.get(key);
+    if (cached && Date.now() < cached.expiresAt) return cached.ref;
+    const inFlight = this.avatarUploads.get(key);
+    if (inFlight) return inFlight;
+    if (this.avatarUploads.size >= 8) return undefined;
+
+    const upload = (async () => {
+      const image = await this.downloadAvatar(source);
+      if (!image) return undefined;
+      const version = createHash('sha256').update(image.bytes).digest('hex');
+      const ref = await storage.uploadFile(
+        `avatars/conversations/instagram/${thread}/${version}`, image.bytes, image.contentType
+      );
+      this.avatarCache.delete(key);
+      this.avatarCache.set(key, { ref, expiresAt: Date.now() + 60 * 60_000 });
+      if (this.avatarCache.size > 512) this.avatarCache.delete(this.avatarCache.keys().next().value!);
+      return ref;
+    })();
+    this.avatarUploads.set(key, upload);
+    try {
+      return await upload;
+    } finally {
+      this.avatarUploads.delete(key);
     }
   }
 }

@@ -230,10 +230,12 @@ test('registry routes two accounts on one system token and keeps API and mobile 
     const [, , id, route] = url.pathname.split('/');
     graphCalls.push(`${id}/${route}`);
     if (route === 'conversations') {
-      assert.equal(url.searchParams.get('fields'), 'id,participants');
+      const fields = url.searchParams.get('fields');
+      assert.match(fields || '', /^id,participants\{id,username,profile_picture_url\}/);
       return Response.json({ data: [{
         id: `provider-${id}`, participants: { data: [
-          { id, username: `own-${id}` }, { id: '4000', username: `customer-${id}` },
+          { id, username: `own-${id}`, profile_picture_url: `https://cdninstagram.com/own-${id}.jpg` },
+          { id: '4000', username: `customer-${id}`, profile_picture_url: `https://cdninstagram.com/peer-${id}.jpg` },
         ] },
       }] });
     }
@@ -251,9 +253,10 @@ test('registry routes two accounts on one system token and keeps API and mobile 
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
 
   const webhook = (accountId: string, sender: string, recipient: string, mid: string,
-    key: string, { echo = false, change = false } = {}) => {
+    key: string, { echo = false, change = false, attachment = false } = {}) => {
     const dm = { sender: { id: sender }, recipient: { id: recipient }, timestamp: 1700000000000,
-      message: { mid, text: mid, ...(echo ? { is_echo: true } : {}) } };
+      message: { mid, ...(attachment ? { attachments: [{ type: 'ig_reel' }] } : { text: mid }),
+        ...(echo ? { is_echo: true } : {}) } };
     const body = JSON.stringify({ object: 'instagram', entry: [{
       id: accountId, ...(change ? { changes: [{ field: 'messages', value: dm }] } : { messaging: [dm] }),
     }] });
@@ -261,7 +264,7 @@ test('registry routes two accounts on one system token and keeps API and mobile 
     return fetchLocal(base + '/webhook', { method: 'POST', body,
       headers: { 'content-type': 'application/json', 'x-hub-signature-256': `sha256=${signature}` } });
   };
-  assert.equal((await webhook('legacy-first', '4000', '1001', 'in-first', 'first-meta')).status, 200);
+  assert.equal((await webhook('legacy-first', '4000', '1001', 'in-first', 'first-meta', { attachment: true })).status, 200);
   assert.equal((await webhook('1002', '4000', '1002', 'in-second', 'second-meta', { change: true })).status, 200);
   const send = { recipient_id: '4000', message: 'reply via API' };
   const response = await fetchLocal(base + '/api/v1/second/messages/send', { method: 'POST',
@@ -270,7 +273,7 @@ test('registry routes two accounts on one system token and keeps API and mobile 
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { recipient_id: '4000', message_id: 'sent-id' });
   assert.equal((await webhook('1002', '1002', '4000', 'sent-id', 'second-meta', { echo: true })).status, 200);
-  assert.equal((await webhook('1002', '1002', '4000', 'mobile-id', 'second-meta', { change: true })).status, 200);
+  assert.equal((await webhook('1002', '1002', '4000', 'mobile-id', 'second-meta', { change: true, attachment: true })).status, 200);
   assert.equal((await webhook('1002', '1001', '4000', 'cross', 'second-meta', { echo: true })).status, 403);
   assert.equal((await webhook('1002', '1002', '4000', 'wrong-key', 'first-meta', { echo: true })).status, 401);
   assert.deepEqual(graphCalls, ['1001/conversations', '1002/conversations', '1002/messages']);
@@ -287,6 +290,30 @@ test('registry routes two accounts on one system token and keeps API and mobile 
   ]), expected);
   assert.equal(published[4].event.senderUsername, undefined);
   assert.equal(published[4].event.timestamp, '2023-11-14T22:13:20.000Z');
+  assert.deepEqual(published.map(({ event }) => event.peerAvatarUrl), [
+    'https://cdninstagram.com/peer-1001.jpg',
+    ...Array(4).fill('https://cdninstagram.com/peer-1002.jpg'),
+  ]);
+  assert.ok(published.every(({ event }) => Number.isFinite(Date.parse(event.peerAvatarObservedAt ?? ''))));
+  assert.equal(published[1].event.peerAvatarObservedAt, published[4].event.peerAvatarObservedAt);
+  for (const index of [0, 4]) {
+    assert.equal(published[index].event.text, '🎬 Reel');
+    assert.equal(published[index].event.attachmentPreview, true);
+  }
+  assert.equal(published[1].event.attachmentPreview, false);
+  const indexPath = base + '/api/v1/second/conversations?index=true';
+  assert.equal((await fetchLocal(indexPath, {
+    headers: connectorHeaders({ authorization: 'Bearer first-api' }),
+  })).status, 401);
+  const indexResponse = await fetchLocal(indexPath, {
+    headers: connectorHeaders({ authorization: 'Bearer second-api' }),
+  });
+  assert.equal(indexResponse.status, 200);
+  const index = await indexResponse.json();
+  assert.equal(index.ownId, '1002');
+  assert.deepEqual(index.ownAliases.sort(), ['1002', 'legacy-second']);
+  assert.equal(index.data[0].participants.data[1].profile_picture_url,
+    'https://cdninstagram.com/peer-1002.jpg');
 });
 
 test('flag ON + env de cuentas vacío → arranca con 0 legacy y log claro (C1)', () => {

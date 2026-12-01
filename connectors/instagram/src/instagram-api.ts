@@ -77,13 +77,14 @@ export interface MediaItem {
 
 export interface Conversation {
   id: string;
-  participants: { data: Array<{ id: string; username: string }> };
+  participants: { data: Array<{ id: string; username?: string; profile_picture_url?: string }> };
   messages: {
     data: Array<{
       id: string;
       message: string;
       from: { id: string; username: string };
       created_time: string;
+      attachments?: { data?: unknown[] };
     }>;
   };
   updated_time: string;
@@ -244,25 +245,31 @@ export class InstagramAPI {
     return this.request<{ id: string }>(`/${commentId}/replies`, {}, 'POST', { message });
   }
 
-  async getConversations(limit = 20) {
-    return this.request<{ data: Conversation[] }>(
-      `/${this.primaryAccountId()}/conversations`,
-      {
-        fields: 'id,participants,messages{id,message,from,created_time},updated_time',
-        platform: 'instagram',
-        limit: String(limit),
-      }
-    );
+  async getConversations(limit = 20, forIndex = false) {
+    const messages = forIndex
+      ? 'messages{id,message,from,created_time,attachments}'
+      : 'messages{id,message,from,created_time}';
+    const params = { fields: `id,participants,${messages},updated_time`, platform: 'instagram', limit: String(limit) };
+    if (forIndex) return this.requestWithParticipantPictures<{ data: Conversation[] }>(params);
+    return this.request<{ data: Conversation[] }>(`/${this.primaryAccountId()}/conversations`, params);
   }
 
   async getConversationParticipants() {
-    return this.request<{ data: Array<Pick<Conversation, 'id' | 'participants'>> }>(
-      `/${this.primaryAccountId()}/conversations`,
-      { fields: 'id,participants', platform: 'instagram', limit: '50' },
-      'GET',
-      undefined,
-      AbortSignal.timeout(3000)
-    );
+    return this.requestWithParticipantPictures<{
+      data: Array<Pick<Conversation, 'id' | 'participants'>>;
+    }>({ fields: 'id,participants', platform: 'instagram', limit: '50' }, AbortSignal.timeout(3000));
+  }
+
+  private async requestWithParticipantPictures<T>(params: Record<string, string>, signal?: AbortSignal) {
+    const endpoint = `/${this.primaryAccountId()}/conversations`;
+    const fields = params.fields.replace('participants', 'participants{id,username,profile_picture_url}');
+    try {
+      return await this.request<T>(endpoint, { ...params, fields }, 'GET', undefined, signal);
+    } catch (error) {
+      // Some Graph surfaces reject the optional field instead of omitting it.
+      if (!(error instanceof Error) || !error.message.includes('profile_picture_url')) throw error;
+      return this.request<T>(endpoint, params, 'GET', undefined, signal);
+    }
   }
 
   async sendMessage(recipientId: string, messageText: string) {

@@ -1,4 +1,4 @@
-import { MinIOClient, parseStorageRefValue, withStoragePrefix } from './minio-client';
+import { parseStorageRefValue, storageFromEnv, withStoragePrefix } from './minio-client';
 
 describe('shared S3 storage helpers', () => {
   it('parses durable s3 refs as primary storage', () => {
@@ -60,13 +60,7 @@ integrationDescribe('shared S3 storage integration', () => {
   });
 
   it('roundtrips new media through primary S3 storage', async () => {
-    const client = new MinIOClient(
-      process.env.S3_ENDPOINT!,
-      process.env.AWS_ACCESS_KEY_ID!,
-      process.env.AWS_SECRET_ACCESS_KEY!,
-      process.env.S3_BUCKET!,
-      false
-    );
+    const client = storageFromEnv()!;
 
     const uri = await client.uploadFile(
       'attachments/test/hello.txt',

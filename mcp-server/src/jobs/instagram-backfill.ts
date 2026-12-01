@@ -14,6 +14,9 @@ import {
   InstagramEvent,
   InstagramIngestionService,
 } from '../application/instagram-ingestion.service';
+import { connectorSecretFor, requireAccount } from '../domain/account-registry';
+import { storageFromEnv } from '../infrastructure/storage/minio-client';
+import { InstagramConversation, InstagramMessage, messageToEvent } from './instagram-backfill-dm';
 
 const logger = pino({
   transport: { target: 'pino-pretty', options: { colorize: true } },
@@ -26,6 +29,7 @@ const CONNECTOR_SECRET = requireConnectorSecret();
 type BackfillConfig = {
   connectorUrl: string;
   databaseUrl: string;
+  accountSecret: string;
   account: string;
   dryRun: boolean;
   validateOnly: boolean;
@@ -38,21 +42,6 @@ type BackfillConfig = {
   maxMedia: number;
   maxCommentsPerMedia: number;
   maxMentions: number;
-};
-
-type Conversation = {
-  id: string;
-  updated_time?: string;
-  participants?: { data?: Array<{ id?: string; username?: string }> };
-  messages?: { data?: InstagramMessage[] };
-};
-
-type InstagramMessage = {
-  id?: string;
-  message?: string;
-  text?: string;
-  created_time?: string;
-  from?: { id?: string; username?: string };
 };
 
 type MediaItem = {
@@ -93,12 +82,14 @@ function requireDatabaseUrl(): string {
 }
 
 function configFromEnv(): BackfillConfig {
+  const account = requireAccount('instagram', process.env.INSTAGRAM_BACKFILL_ACCOUNT || 'barbelpapis');
   return {
     connectorUrl: (
-      process.env.INSTAGRAM_CONNECTOR_URL || 'http://instagram-connector:3003'
+      account.connectorUrl || process.env.INSTAGRAM_CONNECTOR_URL || 'http://instagram-connector:3003'
     ).replace(/\/+$/, ''),
     databaseUrl: requireDatabaseUrl(),
-    account: process.env.INSTAGRAM_BACKFILL_ACCOUNT || 'barbelpapis',
+    account: account.accountId,
+    accountSecret: connectorSecretFor(account),
     dryRun: boolEnv('INSTAGRAM_BACKFILL_DRY_RUN', true),
     validateOnly: boolEnv('INSTAGRAM_BACKFILL_VALIDATE_ONLY', false),
     includeDms: boolEnv('INSTAGRAM_BACKFILL_INCLUDE_DMS', true),
@@ -113,19 +104,20 @@ function configFromEnv(): BackfillConfig {
   };
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
+async function fetchJson<T>(url: string, accountSecret: string): Promise<T> {
   // A GET has no body, so it signs "{}".
   const timestamp = Math.floor(Date.now() / 1000);
   const response = await fetch(url, {
     headers: {
       'X-Connector-Signature': generateHMACSignature({}, timestamp, CONNECTOR_SECRET),
       'X-Connector-Timestamp': String(timestamp),
+      Authorization: `Bearer ${accountSecret}`,
     },
+    redirect: 'error',
+    signal: AbortSignal.timeout(30_000),
   });
+  if (!response.ok) throw new Error(`Instagram connector returned HTTP ${response.status}`);
   const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} ${url}: ${text.slice(0, 400)}`);
-  }
   return (text ? JSON.parse(text) : {}) as T;
 }
 
@@ -145,11 +137,12 @@ type ProbeResult = Awaited<ReturnType<typeof probe>>;
 
 async function validateConnector(config: BackfillConfig) {
   const base = `${config.connectorUrl}/api/v1/${config.account}`;
-  const token = await probe('token_valid', () => fetchJson(`${base}/token/validate`));
-  const profile = await probe('instagram_business_basic', () => fetchJson(`${base}/profile`));
-  const media = await probe('media_read', () => fetchJson(`${base}/media?limit=1`));
+  const read = <T>(url: string) => fetchJson<T>(url, config.accountSecret);
+  const token = await probe('token_valid', () => read(`${base}/token/validate`));
+  const profile = await probe('instagram_business_basic', () => read(`${base}/profile`));
+  const media = await probe('media_read', () => read(`${base}/media?limit=1`));
   const conversations = await probe('instagram_business_manage_messages', () =>
-    fetchJson(`${base}/conversations?limit=1`)
+    read(`${base}/conversations?limit=1`)
   );
 
   let comments: ProbeResult = {
@@ -158,11 +151,11 @@ async function validateConnector(config: BackfillConfig) {
     error: 'no media to probe comments',
   };
   try {
-    const mediaRows = await fetchJson<{ data?: MediaItem[] }>(`${base}/media?limit=1`);
+    const mediaRows = await read<{ data?: MediaItem[] }>(`${base}/media?limit=1`);
     const mediaId = mediaRows.data?.[0]?.id;
     if (mediaId) {
       comments = await probe('instagram_business_manage_comments', () =>
-        fetchJson(`${base}/media/${mediaId}/comments?limit=1`)
+        read(`${base}/media/${mediaId}/comments?limit=1`)
       );
     }
   } catch (error) {
@@ -172,25 +165,6 @@ async function validateConnector(config: BackfillConfig) {
   const probes = [token, profile, media, comments, conversations];
   logger.info({ account: config.account, probes }, 'instagram connector validation completed');
   return probes;
-}
-
-function messageToEvent(
-  account: string,
-  conversation: Conversation,
-  message: InstagramMessage
-): InstagramEvent {
-  const from = message.from || {};
-  return {
-    platform: 'instagram',
-    account,
-    eventType: 'dm',
-    senderId: from.id || 'unknown',
-    senderUsername: from.username,
-    conversationId: conversation.id,
-    messageId: message.id,
-    text: message.message || message.text || '',
-    timestamp: message.created_time || conversation.updated_time || new Date().toISOString(),
-  };
 }
 
 function mediaToEvent(account: string, media: MediaItem): InstagramEvent {
@@ -228,7 +202,7 @@ async function ingestOrLog(
   stats.seen += 1;
   stats[event.eventType] = (stats[event.eventType] || 0) + 1;
   if (!service) {
-    logger.info({ event }, 'DRY_RUN would ingest instagram event');
+    logger.info({ account: event.account, eventType: event.eventType }, 'DRY_RUN would ingest instagram event');
     return;
   }
   await service.handleEvent(event);
@@ -237,6 +211,7 @@ async function ingestOrLog(
 
 async function backfill(config: BackfillConfig, service: InstagramIngestionService | null) {
   const base = `${config.connectorUrl}/api/v1/${config.account}`;
+  const read = <T>(url: string) => fetchJson<T>(url, config.accountSecret);
   const stats: Record<string, number> = {
     seen: 0,
     ingested: 0,
@@ -247,14 +222,24 @@ async function backfill(config: BackfillConfig, service: InstagramIngestionServi
   };
 
   if (config.includeDms && config.maxConversations > 0) {
-    const conversations = await fetchJson<{ data?: Conversation[] }>(
-      `${base}/conversations?limit=${config.maxConversations}`
-    ).catch(error => {
+    const conversations = await read<{
+      ownId?: string;
+      ownAliases?: string[];
+      data?: InstagramConversation[];
+    }>(`${base}/conversations?index=true&limit=${config.maxConversations}`).catch(error => {
       logger.warn({ error: String(error) }, 'instagram DMs unavailable; continuing without DMs');
-      return { data: [] };
+      return undefined;
     });
-    for (const conversation of conversations.data || []) {
-      const messages = await fetchJson<{ data?: InstagramMessage[] }>(
+    const observedAt = new Date().toISOString();
+    const ownId = conversations?.ownId;
+    if (conversations && !ownId) {
+      logger.warn('Instagram connector did not return the configured own ID; skipping DMs');
+    }
+    const ownAliases = new Set(conversations?.ownAliases ?? []);
+    if (ownId) ownAliases.add(ownId);
+    for (const conversation of conversations?.data ?? []) {
+      if (!ownId) break;
+      const messages = await read<{ data?: InstagramMessage[] }>(
         `${base}/conversations/${encodeURIComponent(conversation.id)}/messages?limit=${config.maxMessagesPerConversation}`
       ).catch(error => {
         logger.warn(
@@ -264,17 +249,18 @@ async function backfill(config: BackfillConfig, service: InstagramIngestionServi
         return { data: conversation.messages?.data || [] };
       });
       for (const message of messages.data || []) {
-        await ingestOrLog(service, messageToEvent(config.account, conversation, message), stats);
+        const event = messageToEvent(config.account, ownId, ownAliases, conversation, message, observedAt);
+        if (event) await ingestOrLog(service, event, stats);
       }
     }
   }
 
   if (config.includeMedia && config.maxMedia > 0) {
-    const media = await fetchJson<{ data?: MediaItem[] }>(`${base}/media?limit=${config.maxMedia}`);
+    const media = await read<{ data?: MediaItem[] }>(`${base}/media?limit=${config.maxMedia}`);
     for (const item of media.data || []) {
       await ingestOrLog(service, mediaToEvent(config.account, item), stats);
       if (!config.includeComments || config.maxCommentsPerMedia <= 0) continue;
-      const comments = await fetchJson<{ data?: CommentItem[] }>(
+      const comments = await read<{ data?: CommentItem[] }>(
         `${base}/media/${encodeURIComponent(item.id)}/comments?limit=${config.maxCommentsPerMedia}`
       ).catch(error => {
         logger.warn({ mediaId: item.id, error: String(error) }, 'failed to fetch IG comments');
@@ -287,7 +273,7 @@ async function backfill(config: BackfillConfig, service: InstagramIngestionServi
   }
 
   if (config.includeMentions && config.maxMentions > 0) {
-    const mentions = await fetchJson<{ data?: MediaItem[] }>(
+    const mentions = await read<{ data?: MediaItem[] }>(
       `${base}/mentions?limit=${config.maxMentions}`
     ).catch(error => {
       logger.warn(
@@ -320,10 +306,7 @@ async function backfill(config: BackfillConfig, service: InstagramIngestionServi
 
 async function main() {
   const config = configFromEnv();
-  logger.info(
-    { config: { ...config, databaseUrl: config.databaseUrl.replace(/:\/\/.*@/, '://***@') } },
-    'instagram backfill starting'
-  );
+  logger.info({ account: config.account, dryRun: config.dryRun }, 'instagram backfill starting');
 
   const probes = await validateConnector(config);
   if (config.validateOnly) {
@@ -332,8 +315,8 @@ async function main() {
   }
 
   const pool = config.dryRun ? null : new Pool({ connectionString: config.databaseUrl, max: 4 });
-  const service = pool ? new InstagramIngestionService(pool) : null;
   try {
+    const service = pool ? new InstagramIngestionService(pool, storageFromEnv()) : null;
     if (pool) await pool.query('SELECT 1');
     const stats = await backfill(config, service);
     logger.info(

@@ -332,3 +332,18 @@ test('does not publish a failed or already published container', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('participant lookup keeps usernames when Graph rejects the optional photo field', async t => {
+  const fields: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const query = new URL(input).searchParams.get('fields') || '';
+    fields.push(query);
+    if (query.includes('profile_picture_url')) {
+      return jsonResponse({ error: { message: 'Unknown field profile_picture_url' } }, 400);
+    }
+    return jsonResponse({ data: [{ id: 'thread', participants: { data: [{ id: 'peer', username: 'name' }] } }] });
+  });
+  const results = await reelTestApi().getConversationParticipants();
+  assert.equal(results.data[0].participants.data[0].username, 'name');
+  assert.deepEqual(fields, ['id,participants{id,username,profile_picture_url}', 'id,participants']);
+});

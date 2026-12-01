@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { EventConsumers } from './infrastructure/events/consumers';
 import { MessageIngestionService } from './application/message-ingestion.service';
 import { InstagramIngestionService } from './application/instagram-ingestion.service';
+import { storageFromEnv } from './infrastructure/storage/minio-client';
 import { EmbeddingJob } from './infrastructure/jobs/embedding-job';
 
 // SC-1239 C2: no hardcoded fallback — fail at startup naming the variable.
@@ -35,7 +36,7 @@ async function main() {
 
   // Create ingestion services
   const ingestionService = new MessageIngestionService(dbPool, ENCRYPTION_KEY);
-  const instagramService = new InstagramIngestionService(dbPool);
+  const instagramService = new InstagramIngestionService(dbPool, storageFromEnv());
 
   // Create event consumers with TLS support
   const consumers = new EventConsumers(NATS_URL, ingestionService, NATS_CA_CERT, instagramService);

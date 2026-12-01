@@ -129,6 +129,10 @@ export class EventConsumers {
                 this.logger.warn(`IG event missing eventType: subject=${msg.subject}`);
                 return;
               }
+              if (payload.platform !== 'instagram' || msg.subject.split('.')[1] !== payload.account) {
+                this.logger.warn('Instagram event account does not match its NATS subject');
+                return;
+              }
               await this.instagramService!.handleEvent(payload);
             } catch (e) {
               this.logger.error(`Error processing IG event (${msg.subject}): ${e}`);

@@ -7,10 +7,11 @@ import {
   CredentialStore,
   actorFromHeaders,
   credentialStoreEnabled,
+  dmConversationId,
 } from '@mcp-socialmedia/shared';
 import { connectorApiGate } from './api-gate';
 import { discoverFacebookInstagramAccount, InstagramAPI, InstagramConfig } from './instagram-api';
-import { WebhookEvent, WebhookLog, createWebhookRouter, dmConversationId } from './webhook';
+import { WebhookEvent, WebhookLog, createWebhookRouter } from './webhook';
 import { webhookAuthorization } from './webhook-access';
 import { loadConfiguredAccounts, accountAuthorization, secretMatches } from './account-access';
 import { InstagramEventPublisher } from './publisher';
@@ -323,7 +324,12 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
     app.use('/webhook', webhookAuthorization(webhookAccounts, bizIdToAccount, verifyToken));
   }
 
-  type PeerDetails = { username?: string; providerConversationId: string };
+  type PeerDetails = {
+    username?: string;
+    picture?: string;
+    observedAt: string;
+    providerConversationId: string;
+  };
   const peerCache = new Map<
     string,
     { peers: Map<string, PeerDetails>; fetchedAt: number; pending?: Promise<void> }
@@ -331,7 +337,7 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
 
   async function resolvePeer(account: string, peerId: string): Promise<PeerDetails | undefined> {
     const entry = accounts.get(account);
-    if (!entry || !ownIds.has(account) || peerId === ownIds.get(account)) return undefined;
+    if (!entry || !ownIds.has(account) || bizIdToAccount.get(peerId) === account) return undefined;
     if (entry.config.primaryApi !== 'facebook-login' && (!entry.config.accessToken || entry.ready === false)) {
       return undefined;
     }
@@ -342,12 +348,15 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
     cached.pending ??= entry.api.getConversationParticipants()
       .then(({ data }) => {
         const peers = new Map<string, PeerDetails>();
+        const observedAt = new Date().toISOString();
         for (const conversation of data) {
           if (!conversation?.id) continue;
           for (const participant of conversation.participants?.data ?? []) {
             if (!participant?.id) continue;
             peers.set(participant.id, {
               username: participant.username,
+              picture: participant.profile_picture_url,
+              observedAt,
               providerConversationId: conversation.id,
             });
           }
@@ -355,7 +364,7 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
         cached.peers = peers;
       })
       .catch(() => {
-        (opts.log ?? logger).warn({ account }, 'Instagram peer username lookup failed');
+        (opts.log ?? logger).warn({ account }, 'Instagram peer profile lookup failed');
       })
       .finally(() => {
         cached.fetchedAt = Date.now();
@@ -372,6 +381,8 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
       if (event.type === 'dm' && event.peerId) {
         const peer = await resolvePeer(account, event.peerId);
         event.peerUsername = peer?.username;
+        event.peerAvatarUrl = peer?.picture;
+        event.peerAvatarObservedAt = peer?.picture ? peer.observedAt : undefined;
         event.providerConversationId = peer?.providerConversationId;
         if (event.direction === 'INBOUND') event.senderUsername = event.peerUsername;
       }
@@ -645,6 +656,15 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
     if (!entry) return res.status(404).json({ error: `Account '${req.params.account}' not found` });
     try {
       const limit = parseInt(req.query.limit as string) || 20;
+      if (req.query.index === 'true') {
+        const ownId = ownIds.get(entry.name);
+        if (!ownId || req.params.account !== entry.name || accounts.get(entry.name)?.api !== entry.api) {
+          return res.status(403).json({ error: 'Instagram index requires the configured account' });
+        }
+        const ownAliases = [...bizIdToAccount].filter(([, account]) => account === entry.name)
+          .map(([id]) => id);
+        return res.json({ ...(await entry.api.getConversations(limit, true)), ownId, ownAliases });
+      }
       res.json(await entry.api.getConversations(limit));
     } catch (error) {
       res.status(500).json({ error: String(error) });
@@ -670,10 +690,13 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
           senderId: ownId,
           peerId,
           peerUsername: peer?.username,
+          peerAvatarUrl: peer?.picture,
+          peerAvatarObservedAt: peer?.picture ? peer.observedAt : undefined,
           providerConversationId: peer?.providerConversationId,
           conversationId: dmConversationId(peerId, ownId),
           messageId: result.message_id,
           text: message,
+          attachmentPreview: false,
           timestamp,
           raw: result,
         });
