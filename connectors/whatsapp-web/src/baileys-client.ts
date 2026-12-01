@@ -2,6 +2,7 @@ import { GroupMetadataCache } from './group-metadata-cache';
 import { readContactBlocked } from './contact-block';
 import { directReceiptStatus } from './receipt-status';
 import { chatPinState } from './chat-pin-state';
+import { extractMissingKeyIds, requestMissingAppStateKeys } from './app-state-key-request';
 import { publishedWhatsAppWebVersion, qrPageUrl, whatsappSocketOptions } from './url-config';
 import { CommunityService, CommunityError } from './novedades-communities';
 import {
@@ -806,6 +807,32 @@ const KEY_CACHE_MAX = 2000;
  * explicit call persists it, after WhatsApp accepted it.
  */
 const OWN_MUTATION_ECHO_MS = 30_000;
+
+/**
+ * Cap for one inbound media download. WhatsApp documents reach 2 GB and
+ * buffering one OOM-killed this pod (SC-6631, MCPBackendOOMKilled 2026-11-25);
+ * oversized media is skipped, never downloaded.
+ */
+const WA_INBOUND_MEDIA_DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
+
+export function inboundMediaMaxBytes(): number {
+  // CONTRACT: env.whatsapp-connector.max-inbound-media.v1
+  const raw = parseInt(process.env.WA_MAX_INBOUND_MEDIA_BYTES || '', 10);
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : WA_INBOUND_MEDIA_DEFAULT_MAX_BYTES;
+}
+
+/** The sender's declared media size (attacker-controlled metadata — the
+ * stream cap in `readNovedadesMediaStream` is the real guard). */
+export function declaredMediaBytes(msg: WAMessage): number {
+  const c = normalizeMessageContent(msg.message);
+  const media =
+    c?.imageMessage ||
+    c?.videoMessage ||
+    c?.audioMessage ||
+    c?.documentMessage ||
+    c?.stickerMessage;
+  return Number(media?.fileLength ?? 0) || 0;
+}
 
 /** Options of the outbound edit/delete calls. */
 export interface MessageMutationRequest {
@@ -1832,8 +1859,18 @@ export class BaileysClient extends EventEmitter {
       const version = this.lastPublishedWebVersion;
       this.logger.info(`Baileys WA version=${version?.join('.') ?? 'bundled'}`);
       const baileysLogger = pino({ level: 'warn' }) as any;
+      const requestedAppStateKeys = new Set<string>();
+      const rawBaileysWarn = baileysLogger.warn.bind(baileysLogger);
+      baileysLogger.warn = (...args: unknown[]) => {
+        rawBaileysWarn(...args);
+        const keyIds = extractMissingKeyIds(args);
+        if (!keyIds.length || this.sock !== socket || !this.meJid) return;
+        void requestMissingAppStateKeys(socket, this.meJid, keyIds, requestedAppStateKeys, line =>
+          this.logger.warn(line)
+        );
+      };
 
-      this.sock = makeWASocket({
+      const socket = makeWASocket({
         ...whatsappSocketOptions(),
         ...(version ? { version } : {}),
         auth: {
@@ -1858,6 +1895,7 @@ export class BaileysClient extends EventEmitter {
         getMessage: key => this.getMessageForRetry(key),
       });
 
+      this.sock = socket;
       this.bindSocketEvents(saveCreds);
       this.startWatchdog();
     } finally {
@@ -2058,6 +2096,21 @@ export class BaileysClient extends EventEmitter {
           !novedadesKind(msg.key)
         )
           continue;
+        // DGX-1587: sending from any device (the phone) means that chat was opened —
+        // WhatsApp clears its badge there and the linked session never hears about
+        // it (read state is per-device). Zero it here, store and DB, so the
+        // dashboard does not keep a phantom "1" after the owner replies.
+        if (
+          msg.key?.fromMe &&
+          msg.key.remoteJid &&
+          msg.message &&
+          (isLive || appendMediaEligible(msg, Date.now(), 60_000))
+        ) {
+          const sentNorm = this.normalizeJid(msg.key.remoteJid);
+          const sentChat = this.chatStore.get(sentNorm);
+          if (sentChat) sentChat.unreadCount = 0;
+          void setCanonicalChatState(sentNorm, { unreadCount: 0 });
+        }
         try {
           await this.ingestMessage(msg, {
             source: isLive ? 'live' : 'baileys_history_sync',
@@ -2564,7 +2617,9 @@ export class BaileysClient extends EventEmitter {
       writes.push(
         ensureParticipant({
           id: normalizedId,
-          name: effectiveName,
+          // INFRA-1611: same rule as preferWhatsAppContactName — a push-only
+          // contact event must not clobber a saved name already on the row.
+          name: source === 'saved' ? effectiveName : undefined,
           pushName: identity.pushName,
           phone: this.phoneFromJid(rawId),
         })
@@ -2852,9 +2907,12 @@ export class BaileysClient extends EventEmitter {
     if (pushName) {
       this.rememberContactName([senderRaw, waMessage.senderWaId], pushName, 'push');
     }
+    // INFRA-1611: a push name is never the alias. `participants.name` holds the
+    // saved name (recordContactName / a 'saved' contact event); writing pushName
+    // here clobbered it on every inbound message (the upsert prefers the new
+    // value). The readers fall back to push_name when name is NULL.
     await ensureParticipant({
       id: waMessage.senderWaId,
-      name: pushName,
       pushName,
       phone: this.phoneFromJid(senderRaw),
     });
@@ -3456,20 +3514,30 @@ export class BaileysClient extends EventEmitter {
     caption?: string
   ): Promise<StoredMediaInfo | null> {
     const timeoutMs = parseInt(process.env.WA_MEDIA_DOWNLOAD_TIMEOUT_MS || '30000', 10);
+    const maxBytes = inboundMediaMaxBytes();
+    const declared = declaredMediaBytes(msg);
+    if (declared > maxBytes) {
+      this.logger.warn(
+        `Skipping oversized media ${msg.key?.id} (${declared} bytes > cap ${maxBytes})`
+      );
+      return null;
+    }
 
     let buffer: Buffer;
     try {
-      buffer = await Promise.race([
-        downloadMediaMessage(
-          msg,
-          'buffer',
-          {},
-          { logger: this.logger as any, reuploadRequest: this.sock!.updateMediaMessage }
-        ),
-        new Promise<Buffer>((_, rej) =>
-          setTimeout(() => rej(new Error('downloadMedia timeout')), timeoutMs)
-        ),
-      ]);
+      // Bounded stream read: an oversized media (lying or honest metadata) is
+      // cut off at `maxBytes` instead of OOM-killing the pod (SC-6631).
+      buffer = await readNovedadesMediaStream(
+        () =>
+          downloadMediaMessage(
+            msg,
+            'stream',
+            {},
+            { logger: this.logger as any, reuploadRequest: this.sock!.updateMediaMessage }
+          ),
+        timeoutMs,
+        maxBytes
+      );
     } catch (e: any) {
       this.logger.warn(`downloadMedia failed for ${msg.key?.id}: ${e?.message || e}`);
       return null;

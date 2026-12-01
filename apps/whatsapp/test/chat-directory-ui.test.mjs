@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadChatPages } from '../public/chat-directory.mjs';
+import { loadChatPages, mergeChatRows } from '../public/chat-directory.mjs';
+
+test('a targeted chat refresh reorders the current rows and falls back for new chats', () => {
+  const first = {id:'a', timestamp:'2026-11-30T09:00:00Z', unread: 2};
+  const second = {id:'b', timestamp:'2026-11-30T08:00:00Z', unread: 0};
+  const updated = {...second, timestamp:'2026-11-30T10:00:00Z', unread: 1};
+  assert.deepEqual(mergeChatRows([first, second], [updated]), [updated, first]);
+  assert.equal(mergeChatRows([first, second], [{...updated, id:'c'}]), null);
+});
 
 test('loads more than 500 chats, deduplicates pages and replaces stale rows only at completion', async () => {
   const rows = Array.from({length:650}, (_,i) => ({id:`chat-${i}`}));

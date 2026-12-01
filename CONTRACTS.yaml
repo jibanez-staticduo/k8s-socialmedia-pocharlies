@@ -2270,16 +2270,20 @@ contracts:
     - connectors/telegram/src/api/public-routes.ts
   status: active
   note: >-
-    GET /api/public/messages/:chatId?limit= of the house Telegram connectors
-    (limit default 50): the latest messages of one chat, consumed by the MCP
-    server's providerGet (mcp-server/src/mcp/server.ts canonicalListMessages:
-    social_list_messages with readSource provider). Signed like
-    http.telegram-connector.public-dialogs.v1 (over "<ts>:{}", the limit
-    travels in the query and is not signed): without it 401, with it 200
-    {messages}, 503 {error} while Telegram is not connected, 500 {error}.
-    dgx-infra services/dashboard/api/routes_history.py names it too and sends
-    no signature. The path, the signature scheme and the 200 shape are
+    GET /api/public/messages/:chatId?limit=&before=&after= of the house
+    Telegram connectors (limit default 50): the messages of one chat, consumed
+    by the MCP server's providerGet (mcp-server/src/mcp/server.ts
+    canonicalListMessages: social_list_messages with readSource provider).
+    before <id> returns messages with id < id (newest first), after <id>
+    messages with id > id (oldest first); either cursor paginates past the
+    100-per-call cap of messages.getHistory (INFRA-1008). Signed like
+    http.telegram-connector.public-dialogs.v1 (over "<ts>:{}", the query is
+    not signed): without it 401, with it 200 {messages}, 503 {error} while
+    Telegram is not connected, 500 {error}. dgx-infra
+    services/dashboard/api/routes_history.py names it too and sends no
+    signature. The path, the signature scheme and the 200 shape are
     contract: changing any is breaking — a new `.v2` entry beside this one.
+    The optional query cursors are additive, not a new version.
 - id: http.telegram-connector.public-send.v1
   kind: http-route
   value: /api/public/send/:chatId
@@ -2430,6 +2434,17 @@ contracts:
     tope 100 caracteres) y responde una sola pagina con nextCursor null —
     aditivo: sin q el comportamiento es el de siempre. La app la llama con q
     para el buscador del lateral, que antes solo filtraba la pagina cargada.
+- id: http.whatsapp-app.chat-list-row.v1
+  kind: http-route
+  value: /api/chats/one
+  role: provider
+  files:
+    - apps/whatsapp/server.mjs
+  status: active
+  note: >-
+    Authenticated, account-scoped GET with account, chat and optional archived=only.
+    Returns the same row projection as the chat list in {chat}, with private
+    conditional caching, or 404 for a missing or hidden row.
 - id: http.whatsapp-app.chat-export.v1
   kind: http-route
   value: /api/chat-export
@@ -2614,3 +2629,17 @@ contracts:
   note: 'DGX-1235 B1. correo-bridge consumes the core-NATS subject the Telegram connectors publish (TelegramMessageReceivedEvent),
     queue group correo-bridge, and reads only account, conversationId, chatType, telegramMessageId, telegramTimestamp,
     senderTelegramId and isOutbound. Renaming the subject or those fields breaks it.'
+- id: env.whatsapp-connector.max-inbound-media.v1
+  kind: schema
+  value: WA_MAX_INBOUND_MEDIA_BYTES
+  role: provider
+  files:
+  - connectors/whatsapp-web/src/baileys-client.ts
+  status: active
+  note: 'SC-6631. Byte cap for one inbound WhatsApp media download (default 512 MiB; unset,
+    0 or invalid keeps the default). Media whose declared fileLength exceeds it is skipped
+    with a warn and stored without attachment; the stream is cut at the same cap when the
+    metadata lies. Before this the whole media was buffered without limit and one large
+    document OOM-killed the pod (MCPBackendOOMKilled → Keep mcp-degraded, 2026-11-25).
+    Consumed by the k8s overlay that may set the env; renaming it leaves the cap
+    unconfigurable.'

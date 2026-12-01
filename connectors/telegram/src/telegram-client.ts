@@ -1,6 +1,5 @@
 import {
   TelegramClient,
-  MemoryStorage,
   MemoryStorageDriver,
   MemoryKeyValueRepository,
   MemoryAuthKeysRepository,
@@ -18,6 +17,14 @@ import {
 import type { Long } from '@mtcute/node';
 import type { ITelegramStorageProvider } from '@mtcute/node';
 import type { CommonSendParams } from '@mtcute/node/methods.js';
+import {
+  BoundedMemoryPeersRepository,
+  BoundedMemoryRefMessagesRepository,
+  BoundedMemoryStorage,
+  BoundedMap,
+  cacheLimits,
+  capDialogs,
+} from './bounded-storage';
 import { EventEmitter } from 'events';
 import pino from 'pino';
 import { notifyDashboard as dashboardNotify } from './dashboard-notifier';
@@ -137,6 +144,8 @@ export class HookedMemoryStorageDriver extends MemoryStorageDriver {
 /**
  * SC-1145: the storage provider for a per-sub connector — the same four
  * memory repositories MemoryStorage builds, all wired to the hooked driver.
+ * SKIRM-443: peers and ref-messages are the bounded variants, so a per-sub
+ * pool is capped the same way the house connector is.
  */
 export class PersistHookedStorage implements ITelegramStorageProvider {
   readonly driver: HookedMemoryStorageDriver;
@@ -149,21 +158,27 @@ export class PersistHookedStorage implements ITelegramStorageProvider {
     this.driver = new HookedMemoryStorageDriver(onPersist);
     this.kv = new MemoryKeyValueRepository(this.driver);
     this.authKeys = new MemoryAuthKeysRepository(this.driver);
-    this.peers = new MemoryPeersRepository(this.driver);
-    this.refMessages = new MemoryRefMessagesRepository(this.driver);
+    this.peers = new BoundedMemoryPeersRepository(this.driver, cacheLimits.peersMax());
+    this.refMessages = new BoundedMemoryRefMessagesRepository(
+      this.driver,
+      cacheLimits.refMessagesMax()
+    );
   }
 }
 
 /**
- * SC-1145: storage selection. Only a per-sub connector (credentialSessionKey
- * set) gets the persist hook; the house accounts (no key, flags OFF) keep a
- * plain `new MemoryStorage()`, byte-identical to before.
+ * Storage selection. A per-sub connector (credentialSessionKey set) gets the
+ * persist hook; the house accounts (no key, flags OFF) get a plain driver.
+ * SKIRM-443: both are bounded — the unbounded peers/ref-messages Maps are what
+ * grew the pod to OOM, so the cap applies to every connector, not just the
+ * per-sub ones.
  */
 export function createTelegramStorage(
   credentialSessionKey: string | null | undefined,
   onPersist: () => void
 ): ITelegramStorageProvider {
-  return credentialSessionKey ? new PersistHookedStorage(onPersist) : new MemoryStorage();
+  if (credentialSessionKey) return new PersistHookedStorage(onPersist);
+  return new BoundedMemoryStorage(cacheLimits.peersMax(), cacheLimits.refMessagesMax());
 }
 
 export interface TelegramMessage {
@@ -466,7 +481,8 @@ export class TelegramClientWrapper extends EventEmitter {
     this.logger.info('UserTyping event handler registered');
   }
 
-  private userNameCache = new Map<number, string>();
+  // SKIRM-443: bounded (FIFO) so a long-lived connector can't grow this unbounded.
+  private userNameCache = new BoundedMap<number, string>(cacheLimits.userNameMax());
   private async lookupUserName(userId: number): Promise<string | null> {
     const cached = this.userNameCache.get(userId);
     if (cached !== undefined) return cached;
@@ -474,11 +490,6 @@ export class TelegramClientWrapper extends EventEmitter {
       const peer: any = await this.client.getPeer(userId);
       const name = peer.firstName || peer.username || peer.title || String(userId);
       this.userNameCache.set(userId, name);
-      // Cap cache so it doesn't grow unbounded across long-running sessions.
-      if (this.userNameCache.size > 2000) {
-        const it = this.userNameCache.keys().next();
-        if (!it.done) this.userNameCache.delete(it.value);
-      }
       return name;
     } catch {
       return null;
@@ -680,42 +691,92 @@ export class TelegramClientWrapper extends EventEmitter {
       type: TelegramMessage['chatType'];
       unreadCount: number;
     }> = [];
-    for await (const dialog of this.client.iterDialogs({})) {
-      const peer = dialog.peer;
-      result.push({
-        id: peer.id.toString(),
-        name: chatTitleOf(peer) || 'Unknown',
-        type: mapChatType(peer),
-        unreadCount: dialog.unreadCount,
-      });
+    // SC-1500: one unresolvable peer (PEER_ID_INVALID / missing from the input
+    // cache) must not abort the enumeration — telegram-sync's backfill cycle
+    // then imports ZERO chats (get_dialogs 500s) and the conversation autopilot
+    // starves. Skip + log the bad dialog; on a mid-enumeration API error return
+    // what was read so the cycle still processes the good chats (nothing read
+    // at all keeps failing, so the caller retries).
+    try {
+      for await (const dialog of this.client.iterDialogs({})) {
+        try {
+          const peer = dialog.peer;
+          result.push({
+            id: peer.id.toString(),
+            name: chatTitleOf(peer) || 'Unknown',
+            type: mapChatType(peer),
+            unreadCount: dialog.unreadCount,
+          });
+        } catch (e) {
+          this.logger.warn(`getDialogs: skipping unresolvable peer: ${String(e)}`);
+        }
+      }
+    } catch (e) {
+      if (result.length === 0) throw e;
+      this.logger.warn(
+        `getDialogs: enumeration stopped early (${String(e)}); returning ${result.length} dialogs`
+      );
     }
     return result;
   }
 
   /**
-   * Get message history for a chat
+   * Get message history for a chat.
+   *
+   * `offsetId` pages backwards (messages with id < offsetId, newest first);
+   * `afterId` pages forwards (id > afterId, oldest first) and wins when both
+   * are set. `iterHistory` chunks `messages.getHistory` at 100 per API call
+   * and follows its pagination cursor, so `limit` above 100 returns more than
+   * 100 (INFRA-1008). The boundary id itself is dropped on both sides so the
+   * caller can feed any returned id back as the next cursor without overlap.
    */
   async getMessages(
     chatId: string,
     limit: number = 100,
-    offsetId?: number
+    offsetId?: number,
+    afterId?: number
   ): Promise<TelegramMessage[]> {
     if (!this.connected) throw new Error('Not connected to Telegram');
-    const params: { limit: number; offset?: { id: number; date: number } } = { limit };
-    if (offsetId) params.offset = { id: offsetId, date: 0 };
+    const forward = afterId !== undefined && afterId > 0;
+    const params: {
+      limit: number;
+      offset?: { id: number; date: number };
+      reverse?: boolean;
+    } = { limit: forward ? limit + 1 : limit };
+    if (forward) {
+      params.offset = { id: afterId, date: 0 };
+      params.reverse = true;
+    } else if (offsetId) {
+      params.offset = { id: offsetId, date: 0 };
+    }
 
-    const messages = await withDownloadDeadline(
-      signal =>
-        telegramReadClient(this.client.withParams({ abortSignal: signal }), signal).getHistory(
-          toMtcutePeer(chatId),
-          params
-        ),
-      mediaDeadlineMs()
-    );
     const out: TelegramMessage[] = [];
-    for (const m of messages) {
-      const p = await this.parseMessage(m);
-      if (p) out.push(p);
+    const readHistory = async (signal: AbortSignal): Promise<void> => {
+      const client = telegramReadClient(
+        this.client.withParams({ abortSignal: signal }),
+        signal
+      );
+      for await (const m of client.iterHistory(toMtcutePeer(chatId), params)) {
+        if (forward && m.id <= (afterId ?? 0)) continue;
+        if (!forward && offsetId && m.id >= offsetId) continue;
+        const p = await this.parseMessage(m);
+        if (p) out.push(p);
+        if (out.length === limit) break;
+      }
+    };
+    try {
+      await withDownloadDeadline(readHistory, mediaDeadlineMs());
+    } catch (e) {
+      // SC-1500: peer missing from mtcute's input cache (MtPeerNotFoundError,
+      // "Peer <id> is not found in local cache") — resolve it through the API
+      // (getPeer reindexes the cache) and retry once. A peer Telegram itself
+      // rejects (PEER_ID_INVALID) still propagates: the caller skips that chat
+      // and logs it, which is correct.
+      if (!String(e).includes('is not found in local cache')) throw e;
+      this.logger.warn(`getMessages: reindexing input cache for peer ${chatId} via API`);
+      await this.client.getPeer(toMtcutePeer(chatId));
+      out.length = 0;
+      await withDownloadDeadline(readHistory, mediaDeadlineMs());
     }
     return out;
   }
@@ -1112,8 +1173,11 @@ export class TelegramClientWrapper extends EventEmitter {
           });
         }
       }
-      this.unreadChatsCache = { value: out, expiresAtMs: Date.now() + 30_000 };
-      return out;
+      // SKIRM-443: cap the dialogs snapshot the reconnect/backfill walk builds,
+      // so a large dialog set can't pin an unbounded array between refreshes.
+      const capped = capDialogs(out, cacheLimits.dialogsMax());
+      this.unreadChatsCache = { value: capped, expiresAtMs: Date.now() + 30_000 };
+      return capped;
     })();
 
     this.unreadChatsInflight = refresh;

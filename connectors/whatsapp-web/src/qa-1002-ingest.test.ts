@@ -436,8 +436,12 @@ test('WhatsApp own account 0@s.whatsapp.net is named "WhatsApp"', async () => {
     );
     const conv = calls.find(c => /INSERT INTO conversations/i.test(c.sql))!;
     assert.equal(conv.params[1], 'WhatsApp');
+    // INFRA-1611: the synthetic 'WhatsApp' is a push name, so it lands in
+    // push_name (params[3]), not the alias column `name` (params[2], unset).
+    // The reader falls back to push_name, so the chat still reads "WhatsApp".
     const part = calls.find(c => /INSERT INTO participants/i.test(c.sql))!;
-    assert.equal(part.params[2], 'WhatsApp');
+    assert.equal(part.params[2], undefined, 'a push name never writes the alias column');
+    assert.equal(part.params[3], 'WhatsApp');
   } finally {
     restore();
   }
@@ -618,6 +622,41 @@ test('GET /chats/:jid/photo: a picture hidden by privacy (not-authorized) is 404
       });
       assert.equal(r.status, 500, 'a real failure is still not "no photo"');
     });
+  } finally {
+    restore();
+  }
+});
+
+// DGX-1587: reading on the phone never reaches the linked session (read state is
+// per-device), so the DB badge stuck at "1" forever. Sending in the chat proves it
+// was open: the fromMe upsert must zero the badge in the store and in the DB.
+test('a message WE send zeroes the phantom unread badge (store + DB)', async () => {
+  const routeCanonical = (sql: string): Rows =>
+    /WITH RECURSIVE hop/i.test(sql)
+      ? [{ id: 'professional:2222@lid', external_id: '2222@lid' }]
+      : route(sql);
+  const { calls, restore } = stubPool(routeCanonical);
+  try {
+    const { client, handlers } = makeClient();
+    const norm = priv(client).normalizeJid('2222@lid');
+    priv(client).chatStore.set(norm, { id: norm, name: 'X', unreadCount: 5 });
+    const sent = waMessage({
+      key: { remoteJid: '2222@lid', id: 'SENT-1', fromMe: true },
+      message: { conversation: 'va' },
+    });
+    const now = Math.floor(Date.now() / 1000);
+    await handlers['messages.upsert']({
+      type: 'append', messages: [{ ...sent, messageTimestamp: now - 86_400 }],
+    });
+    assert.equal(priv(client).chatStore.get(norm)?.unreadCount, 5, 'history preserves unread');
+    await handlers['messages.upsert']({
+      type: 'append', messages: [{ ...sent, messageTimestamp: now }],
+    });
+    await new Promise(r => setTimeout(r, 50)); // setCanonicalChatState is fire-and-forget
+    assert.equal(priv(client).chatStore.get(norm)?.unreadCount, 0, 'in-memory store cleared');
+    const zero = calls.find(c => /UPDATE conversations SET[\s\S]*unread_count = CASE/.test(c.sql));
+    assert.ok(zero, 'DB badge zeroed');
+    assert.equal(zero.params[1], 0);
   } finally {
     restore();
   }

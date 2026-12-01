@@ -12,8 +12,9 @@ let mergeRecentMessages;
 let pinnedFirst;
 let shouldSubmitMessageKey;
 let visibleOutgoingMessages;
+let inboundCount;
 const historyReady = import('./chat-history.mjs').then(module => {
-  ({mergeMessages, compareMessages, mergeRecentMessages, pinnedFirst, shouldSubmitMessageKey, visibleOutgoingMessages} = module);
+  ({mergeMessages, compareMessages, mergeRecentMessages, pinnedFirst, shouldSubmitMessageKey, visibleOutgoingMessages, inboundCount} = module);
 });
 const $ = id => document.getElementById(id);
 function safeLocalStorage() { try { return globalThis.localStorage; } catch { return null; } }
@@ -78,8 +79,15 @@ let novedadesUI = null;
 let pinnedUI = null;
 let liveUpdates = null;
 const liveReady = import('./live-updates.mjs').then(({createLiveUpdates}) => {
-  liveUpdates = createLiveUpdates({onHint: hint => featureUI?.reactionHint?.(hint), refresh: async ({hidden}) => {
-    await Promise.all([loadChats({background: true}), hidden ? null : loadMessages(), hidden ? null : pinnedUI?.refresh(), hidden ? null : refreshSendPermission()]);
+  liveUpdates = createLiveUpdates({onHint: hint => featureUI?.reactionHint?.(hint), refresh: async ({account, hidden, conversations}) => {
+    if (account !== state.account) return;
+    const refreshOpenChat = !hidden && (!conversations || conversations.includes(state.chat));
+    await Promise.all([
+      conversations ? refreshChatRows(conversations) : loadChats({background: true}),
+      refreshOpenChat ? loadMessages() : null,
+      refreshOpenChat ? pinnedUI?.refresh() : null,
+      refreshOpenChat ? refreshSendPermission() : null,
+    ]);
   }});
 });
 const state = {account: '', chat: '', chats: [], messages: [], historyMode: false, historyCursor: null, historyInitialized: false, loadingOlder: false, chatFilter: 'all', chatSearch: '', chatRequestToken: 0, messageRequestToken: 0, selectedChat: null, sending: false, version: 0, busy: false, suggesting: false, signature: '', drafts: new Map(), outgoing: new Map(), pollSelections: new Map(), pollSubmitted: new Map(), pollDirty: new Set(), pollAttempts: new Map(), pollBusy: new Set(), recorder: null, stream: null, blob: null, recordingUrl: '', recordingToken: 0, recordingSendToken: null};
@@ -159,7 +167,7 @@ scrollCount.hidden = true;
 scrollBottom.append(scrollCount);
 $('messages').after(scrollBottom);
 let unseenScroll = 0;
-let lastRemoteCount = 0;
+let lastInboundCount = 0;
 function updateScrollBottom() {
   const pane = $('messages');
   const hidden = !state.chat || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 300;
@@ -578,6 +586,33 @@ async function loadChats({background = false} = {}) {
   chatLoads.set(scope, run);
   try { return await run; } finally { chatLoads.delete(scope); }
 }
+async function refreshChatRows(conversations) {
+  if (!state.account || state.chatSearch) return;
+  const account = state.account;
+  const archived = featureUI?.isFeatureView?.() === 'archived';
+  const scope = `${account}:${archived}`;
+  const token = state.chatRequestToken;
+  const inScope = () => state.account === account && !state.chatSearch
+    && state.chatRequestToken === token && state.chatListScope === scope
+    && (featureUI?.isFeatureView?.() === 'archived') === archived;
+  if (!inScope() || state.chatLoading) return loadChats({background: true});
+  const { mergeChatRows } = await import('./chat-directory.mjs');
+  try {
+    const rows = await Promise.all(conversations.map(async chat => {
+      const params = new URLSearchParams({account, chat, ...(archived ? {archived: 'only'} : {})});
+      return (await api(`/api/chats/one?${params}`)).chat;
+    }));
+    if (!inScope()) return;
+    const chats = mergeChatRows(state.chats, rows);
+    if (!chats) return loadChats({background: true});
+    state.chats = chats;
+    chatCache.set(scope, {chats});
+    featureUI?.chatsChanged?.(chats);
+    renderChats();
+  } catch {
+    if (inScope()) await loadChats({background: true});
+  }
+}
 // UX #62.2: el buscador del lateral busca en el servidor (antes solo filtraba la
 // página cargada: 100 de 1033 chats). Vaciar el término restaura la lista normal.
 async function searchChatsOnServer(query, account) {
@@ -689,10 +724,12 @@ function renderMessages() {
   const signature = JSON.stringify([visible, pending.map(item => [item.id, item.state])]);
   if (signature === state.signature) return;
   state.signature = signature;
-  // UX #70.1: los mensajes que llegan mientras estás lejos del final se cuentan en el botón «↓».
-  if (first) { unseenScroll = 0; lastRemoteCount = remote.length; }
-  else if (!atBottom) unseenScroll += Math.max(0, remote.length - lastRemoteCount);
-  lastRemoteCount = remote.length;
+  // UX #70.1: el botón «↓» cuenta los mensajes que LLEGAN mientras estás lejos
+  // del final. Los propios no llegan: enviar desde arriba no era un sin leer.
+  const inbound = inboundCount(remote);
+  if (first) { unseenScroll = 0; lastInboundCount = inbound; }
+  else if (!atBottom) unseenScroll += Math.max(0, inbound - lastInboundCount);
+  lastInboundCount = inbound;
   if (!visible.length) pane.replaceChildren(node('div', 'welcome', 'No hay mensajes sincronizados en esta conversación.'));
   else messageRenderer.reconcileMessageList(pane, visible, {
     showSenderNames: state.selectedChat?.isGroup === true,

@@ -20,3 +20,13 @@ export async function loadChatPages({ fetchPage, isCurrent, onPage, previous = [
     onPage(chats, cursor !== null);
   } while (cursor && isCurrent());
 }
+
+export function mergeChatRows(existing, rows) {
+  const updated = new Map(rows.map(row => [row?.id, row]));
+  const ids = new Set(existing.map(row => row.id));
+  if ([...updated.keys()].some(id => !ids.has(id))) return null;
+  return existing
+    .map(row => updated.get(row.id) || row)
+    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0)
+      || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+}
