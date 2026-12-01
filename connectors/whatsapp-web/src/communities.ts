@@ -28,10 +28,11 @@
  * Nothing is stored: the parent of a community has no chat, and the groups
  * keep the conversation rows group-management.ts already writes.
  */
-import type { GroupMetadata, GroupParticipant } from '@whiskeysockets/baileys';
+import { getBinaryNodeChild, getBinaryNodeChildren, type GroupMetadata, type GroupParticipant, type WASocket } from '@whiskeysockets/baileys';
 import { stripAccountKey } from './db-writer';
 import {
   GROUP_DESCRIPTION_MAX,
+  GROUP_INVITE_CODE,
   GROUP_SUBJECT_MAX,
   GroupActionError,
   isAdminRole,
@@ -141,6 +142,13 @@ export interface CommunityGroupView {
   joined: boolean;
   /** Our admin role there; false when not joined. */
   isAdmin: boolean;
+  /**
+   * WhatsApp's invite code for this group, from the community's `<sub_groups>`
+   * node (whatsmeow's `CommLinkedGroup.code`): what `POST /groups/join` takes
+   * to join a group this account is not in. null when WhatsApp did not send it
+   * (then the caller passes an invite link instead).
+   */
+  inviteCode: string | null;
 }
 
 export interface CommunityCapabilities {
@@ -181,6 +189,25 @@ export interface LinkedGroupEntry {
   subject?: string;
   creation?: number;
   size?: number;
+  /** WhatsApp's invite code for the group (absent when it does not send one). */
+  code?: string;
+}
+
+/** Baileys rc13 drops the invite code from its parsed community response. */
+export async function linkedGroupCodes(socket: WASocket, communityId: string): Promise<Map<string, string>> {
+  const codes = new Map<string, string>();
+  if (typeof socket.query !== 'function') return codes;
+  const result = await socket.query({
+    tag: 'iq',
+    attrs: { type: 'get', xmlns: 'w:g2', to: communityId },
+    content: [{ tag: 'sub_groups', attrs: {} }],
+  }, 5_000).catch(() => undefined);
+  if (!result) return codes;
+  for (const { attrs } of getBinaryNodeChildren(getBinaryNodeChild(result, 'sub_groups'), 'group')) {
+    const id = normalizeGroupJid(attrs.id?.includes('@') ? attrs.id : `${attrs.id}@g.us`);
+    if (id && GROUP_INVITE_CODE.test(attrs.code || '')) codes.set(id, attrs.code);
+  }
+  return codes;
 }
 
 function creationIso(creation: unknown): string | null {
@@ -248,7 +275,7 @@ export function communityView(
   }
   const groupView = (
     id: string,
-    fallback: { subject?: string; size?: number; creation?: number }
+    fallback: { subject?: string; size?: number; creation?: number; code?: string }
   ): CommunityGroupView => {
     const mine = joinedById.get(id);
     const self = mine ? ownParticipantOf(mine) : undefined;
@@ -260,6 +287,7 @@ export function communityView(
       createdAt: creationIso(mine?.creation ?? fallback.creation),
       joined: !!self,
       isAdmin: !!self && isAdminRole(self.admin),
+      inviteCode: self ? null : fallback.code ?? null,
     };
   };
   const announcementId = joined.announcement?.id ?? null;

@@ -71,7 +71,10 @@ test('community detail validates requested identity and omits raw group metadata
   const { request } = await fixture(t, { upstream: () => ({ ok: true, community, linkedGroups: [{ id: groupJid, name: 'Group', participantCount: 3, createdAt: null, inviteCode: 'private' }] }) });
   const response = await request(`/api/communities/${encodeURIComponent(jid)}?account=a`);
   assert.equal(response.status, 200);
-  assert.doesNotMatch(JSON.stringify(await response.json()), /inviteCode|private/);
+  const { linkedGroups } = await response.json();
+  assert.equal(linkedGroups[0].joined, null);
+  assert.equal(linkedGroups[0].inviteCode, null);
+  assert.doesNotMatch(JSON.stringify(linkedGroups), /private/);
   assert.equal((await request(`/api/communities/${encodeURIComponent(groupJid)}?account=a`)).status, 502);
   assert.equal((await request('/api/communities/123@s.whatsapp.net?account=a')).status, 400);
 });
@@ -93,7 +96,7 @@ test('linked archived groups receive a resolved internal chat id only from the s
     upstream: () => ({ ok: true, community, linkedGroups: [{ id: groupJid, name: 'Archived group', chatId: 'hostile' }] }),
     query: async (sql, args) => {
       queries.push({ sql, args });
-      return { rows: args[0] === 'b' ? [{ id: `b:${groupJid}`, wa_chat_id: groupJid }] : [] };
+      return { rows: args[0] === 'b' ? [{ id: `b:${groupJid}`, wa_chat_id: null }] : [] };
     },
   });
   const secondary = await (await request(`/api/communities/${encodeURIComponent(jid)}?account=b`)).json();
@@ -101,7 +104,42 @@ test('linked archived groups receive a resolved internal chat id only from the s
   const primary = await (await request(`/api/communities/${encodeURIComponent(jid)}?account=a`)).json();
   assert.equal(primary.linkedGroups[0].chatId, null);
   assert.match(queries[0].sql, /WHERE account=\$1 AND is_group=true/);
-  assert.deepEqual(queries[0].args, ['b', [groupJid]]);
+  assert.deepEqual(queries[0].args, ['b', [groupJid], [`b:${groupJid}`]]);
+});
+
+test('local group writes use the selected connector and preserve refusals and unconfirmed photos', async t => {
+  const groupChat = `b:${groupJid}`;
+  const photo = { account: 'b', chat: groupChat, data: 'YWJj', mimeType: 'image/png', confirm: true };
+  let photoConfirmed = false;
+  const { request, calls } = await fixture(t, {
+    query: async (_sql, args) => ({ rows: args[0] === 'b' && args[1] === groupChat
+      ? [{ id: groupChat, is_group: true }] : [] }),
+    upstream: call => {
+      if (call.url.endsWith('/join')) {
+        if (call.body.invite === 'expired') return Response.json({ failureClass: 'group_unavailable', error: 'Invite expired' }, { status: 404 });
+        return { joined: true, groupId: groupJid };
+      }
+      return { groupId: groupJid, updated: true, photo: { accepted: true, confirmed: photoConfirmed } };
+    },
+  });
+  assert.equal((await request('/api/groups/photo', { ...photo, account: 'a' })).status, 404);
+  assert.equal((await request('/api/groups/photo', { ...photo, confirm: false })).status, 400);
+  assert.equal((await request('/api/groups/join', { account: 'b', invite: 'https://other.example/AbCd1234' })).status, 400);
+  assert.equal(calls.length, 0);
+  const joined = await request('/api/groups/join', { account: 'b', invite: 'https://chat.whatsapp.com/AbCd1234', groupId: groupJid });
+  assert.deepEqual(await joined.json(), { account: 'b', groupId: groupJid, confirmed: true });
+  assert.equal(calls[0].url, 'http://connector-b/api/v1/groups/join');
+  assert.deepEqual(calls[0].body, { invite: 'AbCd1234', groupId: groupJid });
+  const expired = await request('/api/groups/join', { account: 'b', invite: 'expired' });
+  assert.equal(expired.status, 404);
+  assert.equal((await expired.json()).code, 'group_unavailable');
+  assert.equal((await (await request('/api/groups/photo', photo)).json()).confirmed, false);
+  photoConfirmed = true;
+  assert.deepEqual(await (await request('/api/groups/photo', photo)).json(), {
+    account: 'b', chat: groupChat, groupId: groupJid, confirmed: true,
+  });
+  assert.equal(calls.at(-1).url, 'http://connector-b/api/v1/groups/photo');
+  assert.deepEqual(calls.at(-1).body, { groupId: groupJid, imageBase64: 'YWJj', mimeType: 'image/png', confirm: true });
 });
 
 test('all community writes respect disabled sending while reads remain available', async t => {

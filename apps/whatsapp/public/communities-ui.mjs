@@ -12,13 +12,16 @@ export function canCommunityAction(community, action) {
   return community?.capabilities?.[actionCapability[action]] === true;
 }
 
-export function providerGroupJid(chat) {
+export function providerGroupJid(chat, account) {
   const value = chat?.waChatId ?? chat?.wa_chat_id ?? chat?.id;
-  return typeof value === 'string' && /^\d+(?:-\d+)?@g\.us$/.test(value) ? value : null;
+  const prefix = account && `${account}:`;
+  const jid = prefix && value === chat?.id && value.startsWith(prefix) ? value.slice(prefix.length) : value;
+  return typeof jid === 'string' && /^\d+(?:-\d+)?@g\.us$/.test(jid) ? jid : null;
 }
 
-export function resolveLinkedGroupChat(group, chats) {
-  const loaded = (chats || []).find(chat => chat.isGroup === true && providerGroupJid(chat) === group?.id);
+export function resolveLinkedGroupChat(group, chats, account) {
+  if (group?.joined === false) return null;
+  const loaded = (chats || []).find(chat => chat.isGroup === true && providerGroupJid(chat, account) === group?.id);
   if (loaded) return loaded;
   if (typeof group?.chatId !== 'string' || !group.chatId.trim()) return null;
   return { id: group.chatId, waChatId: group.id, name: group.name || group.id, isGroup: true };
@@ -69,7 +72,19 @@ export function createCommunityClient({ api, getAccount }) {
     return result;
   }
 
-  return { list, detail, create, action, accountChanged() { generation += 1; }, isCurrent: current, scope };
+  async function join(invite, groupId) {
+    const { account, token } = scope();
+    if (!account || !invite?.trim()) throw new Error('Introduce un enlace o código de invitación.');
+    const result = await api('/api/groups/join', { account, invite: invite.trim(), ...(groupId ? { groupId } : {}) });
+    if (!current(account, token)) return null;
+    if (result?.account !== account || !providerGroupJid({ id: result.groupId }) ||
+        (groupId && result.groupId !== groupId) || result.confirmed !== true) {
+      throw new Error('WhatsApp no confirmó la unión al grupo.');
+    }
+    return result;
+  }
+
+  return { list, detail, create, action, join, accountChanged() { generation += 1; }, isCurrent: current, scope };
 }
 
 export function installCommunitiesUI({
@@ -79,6 +94,8 @@ export function installCommunitiesUI({
   api,
   selectChat = () => {},
   getChats = () => [],
+  loadChats = async () => {},
+  sendingEnabled = () => true,
   showError = () => {},
   onOpen = () => {},
 } = {}) {
@@ -128,7 +145,11 @@ export function installCommunitiesUI({
   const title = make('h2', '', 'Comunidades');
   const createButton = button('Nueva', 'communities-new');
   createButton.setAttribute('aria-label', 'Crear comunidad');
-  header.append(title, createButton);
+  const joinButton = button('Unirse a un grupo', 'communities-tool');
+  joinButton.onclick = () => openJoinDialog(null, joinButton);
+  const headerActions = make('div', 'communities-tools');
+  headerActions.append(joinButton, createButton);
+  header.append(title, headerActions);
   const status = make('p', 'communities-status');
   status.setAttribute('role', 'status');
   const listRoot = make('div', 'communities-list');
@@ -154,7 +175,7 @@ export function installCommunitiesUI({
     showError(message);
   }
   function clearError() { status.textContent = ''; status.dataset.kind = ''; }
-  function setBusy(value) { busy = value; createButton.disabled = value; }
+  function setBusy(value) { busy = value; createButton.disabled = value; joinButton.disabled = value || !sendingEnabled(); }
   function currentDetail(id, token, scoped) {
     return !shade.hidden && selected === id && detailGeneration === token && client.isCurrent(scoped.account, scoped.token);
   }
@@ -264,13 +285,20 @@ export function installCommunitiesUI({
       const groupCopy = make('span', 'communities-row-copy');
       groupCopy.append(make('strong', '', group.name || group.id), make('small', '', displayCount(group.participantCount)));
       open.append(groupCopy);
+      open.disabled = group.joined === false;
       open.onclick = () => {
-        const chat = resolveLinkedGroupChat(group, getChats());
+        const chat = resolveLinkedGroupChat(group, getChats(), getAccount());
         if (!chat) { error('Este grupo aún no está sincronizado en esta cuenta. Sincroniza los chats y vuelve a intentarlo.'); return; }
         close();
         selectChat(chat);
       };
       row.append(open);
+      if (group.joined === false && sendingEnabled()) {
+        const join = button('Unirse', 'communities-tool');
+        join.setAttribute('aria-label', `Unirse a ${group.name || group.id}`);
+        join.onclick = () => openJoinDialog(group, join);
+        row.append(join);
+      }
       if (canCommunityAction(community, 'unlink')) {
         const unlink = button('Desvincular', 'communities-unlink');
         unlink.setAttribute('aria-label', `Desvincular ${group.name || group.id}`);
@@ -413,6 +441,42 @@ export function installCommunitiesUI({
     dialogActions(card, 'Añadir grupo', () => mutate('link', { groupJid: select.value }));
     select.focus();
   }
+  function openJoinDialog(group, trigger) {
+    if (busy || !sendingEnabled()) return;
+    const selectedId = selected;
+    const generation = detailGeneration;
+    const scoped = client.scope();
+    const card = openDialog(group ? `Unirse a ${group.name || 'este grupo'}` : 'Unirse a un grupo', trigger);
+    const input = make('input', 'communities-input');
+    input.type = 'text';
+    input.maxLength = 2048;
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', 'Enlace o código de invitación');
+    if (group?.inviteCode) {
+      card.append(make('p', 'communities-dialog-hint', 'La cuenta seleccionada se unirá al grupo de WhatsApp.'));
+    } else {
+      card.append(input);
+      input.focus();
+    }
+    const submit = dialogActions(card, 'Unirse', async () => {
+      if (dialog?.card !== card || generation !== detailGeneration || !client.isCurrent(scoped.account, scoped.token)) return;
+      setBusy(true);
+      try {
+        const result = await client.join(group?.inviteCode || input.value, group?.id);
+        if (!result || !client.isCurrent(scoped.account, scoped.token) || shade.hidden) return;
+        if (dialog?.card === card) closeDialog(false);
+        await loadChats();
+        if (!client.isCurrent(scoped.account, scoped.token) || shade.hidden) return;
+        const chat = resolveLinkedGroupChat({ id: result.groupId }, getChats(), scoped.account);
+        if (chat) { close(); selectChat(chat); return; }
+        if (selected === selectedId && generation === detailGeneration && selectedId) await selectCommunity(selectedId);
+        if (!client.isCurrent(scoped.account, scoped.token) || shade.hidden) return;
+        clearError();
+        status.textContent = 'Te has unido al grupo. Aparecerá en tus chats cuando se sincronice.';
+      } finally { setBusy(false); }
+    });
+    if (group?.inviteCode) submit.focus();
+  }
   async function mutate(name, fields = {}) {
     const community = selectedDetail?.community;
     const id = selected;
@@ -457,6 +521,7 @@ export function installCommunitiesUI({
     if (!shade.hidden) { close(); return; }
     opener = documentRef.activeElement || entry;
     shade.hidden = false;
+    joinButton.disabled = busy || !sendingEnabled();
     entry.setAttribute('aria-expanded', 'true');
     onOpen();
     selected = null;

@@ -37,7 +37,7 @@ import { createChangeBus } from './lib/change-bus.mjs';
 import { hermesApiBaseUrl, syncHermesModelLock } from './lib/hermes-model-lock.mjs';
 import {defaultModelSettings, sessionModelSettings, hermesModelOptions, modelCatalog, validateModelSettings} from './lib/agent-model-settings.mjs';
 import { hermesImages, hermesUserContent, stopHermesRun, readHermesRun, hermesRunFailure, settledHermesTranscript, safeHermesRunText, consumeHermesRun, terminalRun, cancelledHermesTranscript } from './lib/hermes-runs.mjs';
-import { communityJid, communityCreateBody, communityActionBody, publicCommunity, publicCommunityList, publicLinkedGroups } from './lib/communities.mjs';
+import { communityJid, communityCreateBody, communityActionBody, groupInvite, publicCommunity, publicCommunityList, publicLinkedGroups } from './lib/communities.mjs';
 const root = dirname(fileURLToPath(import.meta.url));
 const exec = promisify(execFile);
 const MAX_AVATAR_BYTES = 4 * 1024 * 1024;
@@ -621,6 +621,26 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
     if (options.requireSending && !sendingEnabled(env)) throw fail(403, 'Sending is disabled');
     return connectorRequest(account, path, { ...options, feature: true });
   }
+  async function groupWrite(account, path, body) {
+    if (!sendingEnabled(env)) throw fail(403, 'Sending is disabled');
+    const response = await remote(`${account.connectorUrl.replace(/\/$/, '')}/api/v1${path}`, {
+      method: 'POST',
+      headers: signedHeaders(body, env[account.secretEnv]),
+      body: JSON.stringify(body),
+    }, FEATURE_SEND_TIMEOUT_MS, [400, 403, 404, 405, 409, 413, 422, 501, 502, 503, 504]);
+    const result = await response.json().catch(() => null);
+    if (result?.account !== undefined && result.account !== account.accountId) throw fail(502, 'Group response account does not match');
+    if (!response.ok) {
+      const failureClass = cleanProviderValue(result?.failureClass, 64);
+      if (!failureClass && [404, 405, 501].includes(response.status)) {
+        throw featureError(501, 'UNSUPPORTED_UPSTREAM', 'WhatsApp provider does not support this operation');
+      }
+      throw featureError(response.status, failureClass || 'UPSTREAM_REJECTED',
+        cleanProviderValue(result?.error, 300) || 'WhatsApp group operation failed');
+    }
+    if (!providerAck(result) || Array.isArray(result) || result.ok === false) throw fail(502, 'Invalid WhatsApp group response');
+    return result;
+  }
   async function modelList() {
     if (!env.LITELLM_BASE_URL || !env.LITELLM_API_KEY) throw fail(503, 'Model catalog is not configured');
     const response = await remote(`${env.LITELLM_BASE_URL.replace(/\/$/, '')}/models`, { headers: { authorization: `Bearer ${env.LITELLM_API_KEY}` } });
@@ -910,8 +930,8 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
     }
     res.end(avatar.bytes);
   }
-  async function avatarResponse(req, res, account, chat) {
-    try { await avatarSource(req, res, account, chat); }
+  async function avatarResponse(req, res, account, chat, freshGroupPhoto) {
+    try { await avatarSource(req, res, account, chat, freshGroupPhoto); }
     catch (error) {
       if (error?.code !== 'AVATAR_UNAVAILABLE') throw error;
       privateRevalidation(res);
@@ -919,10 +939,11 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
       res.end(JSON.stringify({ error: error.message, code: error.code }));
     }
   }
-  async function avatarSource(req, res, account, chat) {
+  async function avatarSource(req, res, account, chat, freshGroupPhoto) {
     const conversation = await conversationFor(account, chat);
     const providerChat = providerChatId(conversation);
-    const source = conversation.avatar_url
+    const storedAvatar = freshGroupPhoto && conversation.is_group === true ? null : conversation.avatar_url;
+    const source = storedAvatar
       ? `stored:${createHash('sha256').update(String(conversation.avatar_url)).digest('hex')}`
       : `provider:${createHash('sha256').update(String(providerChat)).digest('hex')}`;
     const cacheKey = `${account.accountId}\u0000${conversation.id}`;
@@ -940,9 +961,9 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
       return;
     }
     const load = async () => {
-      if (conversation.avatar_url) {
+      if (storedAvatar) {
         try {
-          return await readStoredMedia({ ref: conversation.avatar_url, mime_type: 'image/jpeg', file_name: 'avatar.jpg' });
+          return await readStoredMedia({ ref: storedAvatar, mime_type: 'image/jpeg', file_name: 'avatar.jpg' });
         } catch (error) {
           if (error?.status && ![403, 404, 502].includes(error.status)) throw error;
         }
@@ -964,13 +985,15 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
     avatarInflight.set(inflightKey, request);
     try {
       const avatar = await request;
-      setAvatarCacheEntry(cacheKey, source, avatar, avatarCacheConfig.ttlMs);
+      if (avatarInflight.get(inflightKey) === request) setAvatarCacheEntry(cacheKey, source, avatar, avatarCacheConfig.ttlMs);
       sendAvatar(req, res, avatar);
     } catch (error) {
-      if (error?.code === 'AVATAR_UNAVAILABLE') setAvatarCacheEntry(cacheKey, source, { negative: true }, avatarCacheConfig.negativeTtlMs);
+      if (error?.code === 'AVATAR_UNAVAILABLE' && avatarInflight.get(inflightKey) === request) {
+        setAvatarCacheEntry(cacheKey, source, { negative: true }, avatarCacheConfig.negativeTtlMs);
+      }
       throw error;
     } finally {
-      avatarInflight.delete(inflightKey);
+      if (avatarInflight.get(inflightKey) === request) avatarInflight.delete(inflightKey);
     }
   }
   async function actionMessage(account, chat, body, { allowRevoked = false } = {}) {
@@ -1971,6 +1994,7 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
           const capabilities = {
             manageMembers: info?.capabilities?.manageMembers === true,
             editInfo: info?.capabilities?.editInfo === true,
+            changePhoto: info?.capabilities?.changePhoto === true,
             // UX #49.2: announce/restrict son solo de administradores (groups-update.v1).
             changeSettings: info?.capabilities?.changeSettings === true,
           };
@@ -2165,7 +2189,7 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         const a = accountParam(url.searchParams.get('account'));
         const pathChat = path.match(/^\/api\/chats\/([^/]+)\/avatar$/)?.[1];
         const chat = safeChatId(url.searchParams.get('chat') || (pathChat ? decodeURIComponent(pathChat) : null));
-        await avatarResponse(req, res, a, chat); return;
+        await avatarResponse(req, res, a, chat, url.searchParams.get('freshGroupPhoto') === '1'); return;
       }
       if (req.method === 'GET' && /^\/api\/contacts\/[^/]+\/avatar$/.test(path)) {
         const a = accountParam(url.searchParams.get('account'));
@@ -2694,10 +2718,14 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         if (community.id !== jid) throw fail(502, 'Community response does not match the request');
         const linkedGroups = publicLinkedGroups(result.linkedGroups);
         const storedGroups = linkedGroups.length ? await query(
-          'SELECT id, wa_chat_id FROM conversations WHERE account=$1 AND is_group=true AND COALESCE(wa_chat_id,id)=ANY($2::text[])',
-          [a.accountId, linkedGroups.map(group => group.id)]
+          'SELECT id, wa_chat_id FROM conversations WHERE account=$1 AND is_group=true AND (wa_chat_id=ANY($2::text[]) OR id=ANY($2::text[]) OR id=ANY($3::text[]))',
+          [a.accountId, linkedGroups.map(group => group.id), linkedGroups.map(group => `${a.accountId}:${group.id}`)]
         ) : [];
-        const chatIds = new Map(storedGroups.map(group => [group.wa_chat_id || group.id, group.id]));
+        const chatIds = new Map(storedGroups.flatMap(group => {
+          const prefix = `${a.accountId}:`;
+          const bare = group.id.startsWith(prefix) ? group.id.slice(prefix.length) : group.id;
+          return [[bare, group.id], [group.wa_chat_id, group.id]];
+        }));
         return json(200, { account: a.accountId, community, linkedGroups: linkedGroups.map(group => ({ ...group, chatId: chatIds.get(group.id) || null })) });
       }
       if (req.method === 'POST' && path === '/api/communities') {
@@ -2720,6 +2748,36 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         const participants = body.participants.map(item => required(String(item), 'participant', 128));
         const result = await featureConnector(a, '/groups/create', { method: 'POST', body: { subject: name, participants }, requireSending: true });
         return json(200, { account: a.accountId, confirmed: true, ...result });
+      }
+      // CONTRACT: http.whatsapp-app.groups-join.v1
+      if (req.method === 'POST' && path === '/api/groups/join') {
+        const body = await bodyJSON(req); const a = accountParam(body.account);
+        const invite = groupInvite(body.invite);
+        const groupId = body.groupId === undefined ? undefined : communityJid(body.groupId);
+        const result = await groupWrite(a, '/groups/join', { invite, ...(groupId ? { groupId } : {}) });
+        const joined = communityJid(result.groupId, 502);
+        if (result.joined !== true || (groupId && joined !== groupId)) throw fail(502, 'Group join is not confirmed');
+        return json(200, { account: a.accountId, groupId: joined, confirmed: true });
+      }
+      // CONTRACT: http.whatsapp-app.groups-photo.v1
+      if (req.method === 'POST' && path === '/api/groups/photo') {
+        const body = await bodyJSON(req); const a = accountParam(body.account);
+        if (body.confirm !== true) throw fail(400, 'Group photo update requires confirmation');
+        const payload = profilePhotoPayload(body);
+        const conversation = await conversationFor(a, body.chat);
+        if (conversation.is_group !== true) throw fail(400, 'Conversation is not a group');
+        const target = providerChatId(conversation);
+        const prefix = `${a.accountId}:`;
+        const groupId = communityJid(target.startsWith(prefix) ? target.slice(prefix.length) : target, 409);
+        const result = await groupWrite(a, '/groups/photo', { groupId, ...payload, confirm: true });
+        if (result.updated !== true || result.groupId !== groupId || result.photo?.accepted !== true ||
+            typeof result.photo.confirmed !== 'boolean') throw fail(502, 'Invalid group photo response');
+        if (result.photo.confirmed) {
+          const cacheKey = `${a.accountId}\u0000${conversation.id}`;
+          removeAvatarCacheEntry(cacheKey);
+          for (const key of avatarInflight.keys()) if (key.startsWith(`${cacheKey}\u0000`)) avatarInflight.delete(key);
+        }
+        return json(200, { account: a.accountId, chat: conversation.id, groupId, confirmed: result.photo.confirmed });
       }
       if (req.method === 'POST' && (path === '/api/groups/action' || /^\/api\/groups\/[^/]+\/(?:participants|subject|description|settings)$/.test(path))) {
         const body = await bodyJSON(req); const pathParts = path.match(/^\/api\/groups\/([^/]+)\/(participants|subject|description|settings)$/);

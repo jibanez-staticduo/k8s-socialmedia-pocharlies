@@ -200,17 +200,17 @@ test('group capabilities follow the account participant admin role and restrict 
   });
   try {
     let group = await client.getGroupInfo('123@g.us');
-    assert.deepEqual(group.capabilities, { manageMembers: false, editInfo: false });
+    assert.deepEqual(group.capabilities, { manageMembers: false, editInfo: false, changePhoto: false });
     assert.equal(group.hasPhoto, null);
     assert.equal(group.photoLookupStatus, 'unavailable');
     assert.equal(group.participants[1].name, 'Saved member');
     restrict = false;
     group = await client.getGroupInfo('123@g.us');
-    assert.deepEqual(group.capabilities, { manageMembers: false, editInfo: true });
+    assert.deepEqual(group.capabilities, { manageMembers: false, editInfo: true, changePhoto: false });
     admin = 'admin';
     restrict = true;
     group = await client.getGroupInfo('123@g.us');
-    assert.deepEqual(group.capabilities, { manageMembers: true, editInfo: true });
+    assert.deepEqual(group.capabilities, { manageMembers: true, editInfo: true, changePhoto: true });
   } finally {
     restore();
   }
@@ -250,7 +250,7 @@ test('group info survives an optional photo lookup failure without claiming the 
     const group = await client.getGroupInfo('123@g.us');
     assert.equal(group.photoLookupStatus, 'unavailable');
     assert.equal(group.hasPhoto, null);
-    assert.deepEqual(group.capabilities, { manageMembers: true, editInfo: true });
+    assert.deepEqual(group.capabilities, { manageMembers: true, editInfo: true, changePhoto: true });
   } finally {
     restore();
   }

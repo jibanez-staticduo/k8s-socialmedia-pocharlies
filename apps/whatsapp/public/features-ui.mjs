@@ -42,6 +42,7 @@ export const FEATURE_CONTRACT = Object.freeze({
   groupMember: { method: 'POST', path: '/api/groups/action', body: 'account, chat, action=add|remove|promote|demote, participant' },
   groupUpdate: { method: 'POST', path: '/api/groups/action', body: 'account, chat, action=subject|description, value' },
   groupSettings: { method: 'POST', path: '/api/groups/action', body: 'account, chat, action=settings, announce?, restrict?' },
+  groupPhoto: { method: 'POST', path: '/api/groups/photo', body: 'account, chat, data, mimeType, confirm' },
   list: { method: 'GET/POST', path: '/api/lists', response: 'GET lists[]; POST accepts action=list, list, chat|id' },
   starred: { method: 'GET', path: '/api/favorites/starred', response: 'items[] with id, messageId, chatId, text, timestamp' },
   share: { method: 'POST', path: '/api/messages/compose', body: 'account, chat, kind=contact|poll|event, payload' },
@@ -571,6 +572,8 @@ export function installFeatureUI({
   stageFiles = () => false,
   isMessagePinned = () => false,
   onPinsChange = async () => {},
+  onGroupPhotoChanged = () => {},
+  groupPhotoUrl = () => null,
   onOpen = () => {},
 } = {}) {
   if (!documentRef || !state || typeof api !== 'function' || typeof query !== 'function') return null;
@@ -935,7 +938,8 @@ export function installFeatureUI({
     const photo = node('span', 'feature-profile-photo');
     // UX #32.1/#56.2: sin nombre útil se pone la etiqueta, nunca el jid/LID crudo.
     const title = info.name || profile.name || (isGroup ? 'Grupo' : 'Contacto');
-    initialsAvatar(photo, title, profile.avatarUrl || profile.avatar_url || info.avatarUrl || info.avatar_url);
+    initialsAvatar(photo, title, groupPhotoUrl(runtime.account, runtime.chat) ||
+      profile.avatarUrl || profile.avatar_url || info.avatarUrl || info.avatar_url);
     const copy = node('div', 'feature-profile-copy');
     copy.append(node('h3', '', title), node('p', 'feature-muted', isGroup ? 'Grupo' : visiblePresenceLabel(presence, 'es-ES')));
     identity.append(photo, copy);
@@ -946,6 +950,11 @@ export function installFeatureUI({
       appendRichText(about, info.description || info.desc || 'Sin descripción', documentRef, false);
       modal.body.append(about);
       const capabilities = result.capabilities || info.capabilities || {};
+      if (capabilities.changePhoto === true && state.sending) {
+        const changePhoto = button(documentRef, 'Cambiar foto del grupo', 'feature-button subtle');
+        changePhoto.onclick = () => openGroupPhoto();
+        modal.body.append(changePhoto);
+      }
       if (bool(capabilities.editInfo)) {
         const edit = node('div', 'feature-group-edit-actions');
         for (const [label, action] of [['Editar asunto', 'subject'], ['Editar descripción', 'description']]) {
@@ -1070,6 +1079,52 @@ export function installFeatureUI({
       else if (runtime.modal?.body === modal.body) save.disabled = false;
     };
     modal.body.append(form);
+  }
+
+  function openGroupPhoto() {
+    const modal = openModal('Cambiar foto del grupo');
+    const { account, chat, generation } = runtime;
+    const current = () => runtime.modal?.body === modal.body && runtime.account === account &&
+      runtime.chat === chat && runtime.generation === generation;
+    const form = node('form', 'feature-form');
+    const image = field(documentRef, 'Foto del grupo', 'file', 'photo');
+    const mimeTypes = ['image/jpeg', 'image/png', 'image/webp'];
+    image.input.accept = mimeTypes.join(',');
+    image.input.required = true;
+    const submit = button(documentRef, 'Guardar foto', 'feature-button primary');
+    submit.type = 'submit';
+    const notice = node('p', 'feature-muted');
+    notice.setAttribute('role', 'status');
+    form.append(image.wrapper, submit, notice);
+    modal.body.append(form);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled || !current() || !state.sending) return;
+      const file = image.input.files?.[0];
+      if (!file?.size || file.size > 8 * 1024 * 1024 || !mimeTypes.includes(file.type)) {
+        notice.textContent = 'Elige una imagen JPEG, PNG o WebP de hasta 8 MiB.';
+        return;
+      }
+      submit.disabled = true;
+      try {
+        const data = await readBase64(file);
+        if (!current()) return;
+        const result = await request('/api/groups/photo', { data, mimeType: file.type, confirm: true });
+        if (!current()) return;
+        if (result.account !== account || result.chat !== chat || result.confirmed !== true) {
+          notice.textContent = 'WhatsApp todavía no confirma el cambio. Comprueba la foto antes de volver a enviarla.';
+          return;
+        }
+        onGroupPhotoChanged(account, chat);
+        toast('Foto del grupo actualizada.', 'success');
+        closeModal();
+        void openInfo();
+      } catch (error) {
+        if (current()) notice.textContent = error.message || 'No se pudo cambiar la foto.';
+      } finally {
+        if (current()) submit.disabled = false;
+      }
+    };
   }
 
   function openMemberForm() {

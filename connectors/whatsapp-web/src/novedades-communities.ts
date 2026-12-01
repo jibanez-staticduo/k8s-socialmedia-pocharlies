@@ -1,4 +1,5 @@
 import { jidNormalizedUser, type GroupMetadata, type WASocket } from '@whiskeysockets/baileys';
+import { linkedGroupCodes } from './communities';
 
 export class CommunityError extends Error {
   constructor(
@@ -127,6 +128,13 @@ export class CommunityService {
         502
       );
     }
+    const community = await this.publicMetadata(meta);
+    const [participating, codes] = community.capabilities.leave && result.linkedGroups.length
+      ? await Promise.all([
+          this.socket.groupFetchAllParticipating().catch(() => null),
+          linkedGroupCodes(this.socket, jid),
+        ])
+      : [null, new Map<string, string>()] as const;
     const linkedGroups = result.linkedGroups.map(item => {
       if (!item.id || !/^\d+(?:-\d+)?@g\.us$/.test(item.id) || typeof item.subject !== 'string') {
         throw new CommunityError(
@@ -135,14 +143,17 @@ export class CommunityService {
           502
         );
       }
+      const joined = participating ? Object.hasOwn(participating, item.id) : null;
       return {
         id: item.id,
         name: item.subject,
         participantCount: typeof item.size === 'number' ? item.size : null,
         createdAt: typeof item.creation === 'number' ? item.creation : null,
+        joined,
+        inviteCode: joined === false ? codes.get(item.id) ?? null : null,
       };
     });
-    return { community: await this.publicMetadata(meta), linkedGroups };
+    return { community, linkedGroups };
   }
 
   async create(input: unknown): Promise<Community> {

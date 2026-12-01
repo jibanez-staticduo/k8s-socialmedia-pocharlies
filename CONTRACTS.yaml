@@ -1488,6 +1488,51 @@ contracts:
     only). The path, the body fields, the 200 shape, the reasons and the failureClass values are contract:
     changing any is breaking — a new `.v2` entry beside this one. Also consumed by the MCP tool social_invite_to_group
     (mcp-server/src/mcp/server.ts canonicalInviteToGroup; added later, surface unchanged).'
+- id: http.whatsapp-connector.groups-join.v1
+  kind: http-route
+  value: /groups/join
+  role: provider
+  files:
+  - connectors/whatsapp-web/src/api/controller.ts
+  status: active
+  note: 'POST /api/v1/groups/join of the house WhatsApp connectors: this account joins a group it is not
+    in, by its invite code or a `chat.whatsapp.com/<code>` link (Baileys groupAcceptInvite), consumed by
+    the NAS app community panel. HMAC-signed body {invite, groupId?, actor?}: invite is the bare code
+    or the full link (the path segment is the code). If groupId is supplied, read the invite metadata
+    in the same socket before accepting it; a different group returns 409 invite_group_mismatch. A non-invite is
+    400 invalid_request. 400 first, then the sending gate (403 disabled_sending), then 503 disconnected.
+    WhatsApp adds the account and answers the group jid; no jid or a changed socket after the request
+    returns 409 change_not_confirmed. An invalid or
+    expired code, or a group that refuses us → 403 invite_not_allowed / 404 group_unavailable / 422
+    rejected_by_whatsapp (the group-call classes). Already being in is idempotent (WhatsApp answers the
+    jid, nothing to undo). The group''s conversation row is written here (recordGroupConversation, ingest
+    only) so /messages shows it after joining. 200 {joined: true, groupId, conversationId (null without
+    ingest), subject, persisted, group | null}. The communities list now also carries (additively; the v1
+    fields unchanged) each linked group''s `inviteCode` — WhatsApp''s `code` from the community''s
+    <sub_groups> node, null when WhatsApp does not send one (then the caller passes a link). The path, the
+    body fields, the 200 shape and those failureClass values are contract: changing any is breaking — a
+    new `.v2` entry beside this one.'
+- id: http.whatsapp-connector.groups-photo.v1
+  kind: http-route
+  value: /groups/photo
+  role: provider
+  files:
+  - connectors/whatsapp-web/src/api/controller.ts
+  status: active
+  note: 'POST /api/v1/groups/photo of the house WhatsApp connectors: set a group''s icon (Baileys
+    updateProfilePicture, which points the w:profile:picture IQ at the group target; sharp re-encodes).
+    HMAC-signed body {groupId, fileUrl | imageBase64 + mimeType, confirm: true, actor?}: groupId a
+    `…@g.us` (account prefix allowed); the photo exactly like profile-me-photo.v1 (jpeg|png|webp,
+    ≤ 8 MB, bytes sniffed; confirm: true required). 400 invalid_request first, then the sending gate
+    (403 disabled_sending), then 503 disconnected. Fresh metadata: 403 not_group_member / not_group_admin
+    (admins only), 422 community_unsupported. URL input is fetched only after authorization, from
+    public HTTP(S) addresses on default ports and without redirects. The connector checks permission
+    again before writing a fetched photo and keeps the write on the original socket. The write is confirmed by
+    picture identity (photo {available, accepted, confirmed, reason}, same shape as profile-me-photo.v1).
+    200 {updated: true, groupId, photo, mimeType, bytes}. No DB write, no NATS event. The path, the body
+    fields, the 200 shape and the failureClass values are contract: changing any is breaking — a new
+    `.v2` entry beside this one. Also consumed by the MCP tool social_manage_group (action setPhoto,
+    mcp-server/src/mcp/server.ts canonicalManageGroup).'
 - id: http.whatsapp-connector.messages-star.v1
   kind: http-route
   value: /messages/star
@@ -2414,6 +2459,30 @@ contracts:
 # de estas rutas es el propio frontend de la app; los ids
 # http.whatsapp-connector.* nombran el contrato de la casa que la app
 # re-sirve o consume, no una ruta nueva del conector.
+- id: http.whatsapp-app.groups-join.v1
+  kind: http-route
+  value: /api/groups/join
+  role: provider
+  files:
+    - apps/whatsapp/server.mjs
+  status: active
+  note: >-
+    POST autenticado {account, invite, groupId?}. Firma la petición para el
+    conector de la cuenta seleccionada. 200 {account, groupId, confirmed: true}
+    cuando WhatsApp devuelve el grupo esperado. La ficha de comunidad ofrece el
+    código solo para un grupo no unido cuando el proveedor lo facilita.
+- id: http.whatsapp-app.groups-photo.v1
+  kind: http-route
+  value: /api/groups/photo
+  role: provider
+  files:
+    - apps/whatsapp/server.mjs
+  status: active
+  note: >-
+    POST autenticado {account, chat, data, mimeType, confirm: true}, con imagen
+    local en base64. Resuelve el chat dentro de la cuenta seleccionada y firma
+    la petición al conector. 200 {account, chat, groupId, confirmed}; el último
+    campo refleja la comprobación de la foto en WhatsApp.
 - id: http.whatsapp-app.auth-callback.v1
   kind: http-route
   value: /auth/callback

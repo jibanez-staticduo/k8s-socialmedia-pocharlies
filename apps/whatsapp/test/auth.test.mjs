@@ -107,6 +107,7 @@ test('OIDC protects UI/API, validates signed callback claims, and creates an Htt
   assert.equal(welcome.status, 200);
   assert.match(await welcome.text(), /href="\/auth\/login"/);
   assert.equal((await request('/app.js')).status, 302);
+  assert.equal((await request('/shared/avatar-unit.js')).status, 302);
   const unauthenticated = await request('/api/accounts');
   assert.equal(unauthenticated.status, 401);
   assert.deepEqual(await unauthenticated.json(), { error: 'Authentication required', code: 'AUTH_REQUIRED', loginUrl: '/auth/login' });
@@ -117,6 +118,10 @@ test('OIDC protects UI/API, validates signed callback claims, and creates an Htt
   assert.equal(result.callback.status, 302);
   assert.equal(result.callback.headers.get('location'), '/');
   assert.match(result.callback.headers.get('set-cookie'), /HttpOnly/);
+  const avatarScript = await request('/shared/avatar-unit.js', { headers: { cookie: `__Host-wa_session=${result.session}` } });
+  assert.equal(avatarScript.status, 200);
+  assert.match(avatarScript.headers.get('content-type'), /javascript/);
+  assert.match(await avatarScript.text(), /global\.AvatarUnit/);
   const accounts = await request('/api/accounts', { headers: { cookie: `__Host-wa_session=${result.session}` } });
   assert.equal(accounts.status, 200);
   const firstScope = (await accounts.json()).outboxScope;

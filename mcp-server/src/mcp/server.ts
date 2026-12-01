@@ -2556,6 +2556,16 @@ export class MCPServer {
         })
       );
     }
+    if (action === 'setPhoto') {
+      return this.jsonResponse(
+        await this.classifiedConnectorCall(this.waUrl(account), 'POST', '/api/v1/groups/photo', {
+          groupId,
+          fileUrl: this.string(args, 'photoUrl'),
+          confirm: true,
+          ...this.connectorActor(),
+        }, undefined, 75_000)
+      );
+    }
     const participantAction: Record<string, string> = {
       addParticipants: 'add',
       removeParticipants: 'remove',
@@ -3369,14 +3379,17 @@ export class MCPServer {
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
     body?: Record<string, unknown>,
-    idempotency?: { idempotencyKey: string }
+    idempotency?: { idempotencyKey: string },
+    timeoutMs?: number
   ): Promise<any> {
     try {
       return idempotency
-        ? await this.connectorCall(baseUrl, method, path, body, undefined, {
+        ? await this.connectorCall(baseUrl, method, path, body, timeoutMs, {
             'Idempotency-Key': idempotency.idempotencyKey,
           })
-        : await this.connectorCall(baseUrl, method, path, body);
+        : timeoutMs === undefined
+          ? await this.connectorCall(baseUrl, method, path, body)
+          : await this.connectorCall(baseUrl, method, path, body, timeoutMs);
     } catch (error) {
       const match = /^Connector error (\d{3}): ([\s\S]*)$/.exec(safeError(error));
       if (!match) throw error;

@@ -57,6 +57,7 @@ const STATIC = new Set([
   '/profile-ui.mjs',
   '/settings-ui.css',
   '/settings-ui.mjs',
+  '/shared/avatar-unit.js',
   '/sidebar-search.mjs',
   '/status-notifications.mjs',
   '/styles.css',

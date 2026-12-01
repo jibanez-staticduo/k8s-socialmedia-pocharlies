@@ -268,6 +268,7 @@ import {
   normalizeGroupJid,
   normalizeGroupParticipantAction,
   ownParticipant,
+  parseGroupInvite,
   parseGroupJid,
   parseGroupParticipants,
   parseGroupSubject,
@@ -296,6 +297,7 @@ import {
   CommunityView,
   isCommunityParent,
   isLinkedTo,
+  linkedGroupCodes,
   LinkedGroupEntry,
   parseCommunityDescription,
   parseCommunityGroupRequest,
@@ -341,13 +343,16 @@ import {
 import {
   applyProfileUpdates,
   OwnProfilePhotoProvider,
+  ProfileError,
   ProfileIo,
+  ProfilePhotoOutcome,
   ProfileUpdateInput,
   ProfileUpdateResult,
   readOwnProfile,
   readOwnProfilePhotoBytes,
   removeOwnProfilePhoto,
   setOwnProfilePhoto,
+  setPhotoForJid,
 } from './profile-service';
 import {
   buildPrivacyUpdate,
@@ -885,6 +890,17 @@ export interface GroupCreateResult {
   succeeded: number;
   failed: number;
   group: GroupStateView;
+}
+
+/** POST /groups/join. */
+export interface GroupJoinResult {
+  /** `…@g.us` of the group WhatsApp put this account in. */
+  groupId: string;
+  /** conversations.id written (ingest only), else null. */
+  conversationId: string | null;
+  subject: string;
+  persisted: boolean;
+  group: GroupStateView | null;
 }
 
 /** POST /groups/update. */
@@ -6430,7 +6446,13 @@ export class BaileysClient extends EventEmitter {
     return this.communities().list();
   }
   async getCommunity(jid: string) {
-    return this.communities().detail(jid);
+    const communities = this.communities();
+    const socket = this.sock;
+    const detail = await communities.detail(jid);
+    if (this.sock !== socket || !this.isConnected()) {
+      throw new CommunityError('COMMUNITY_DISCONNECTED', 'WhatsApp session changed during the community lookup', 503);
+    }
+    return detail;
   }
   async createNovedadesCommunity(input: unknown) {
     return this.communities().create(input);
@@ -6497,6 +6519,7 @@ export class BaileysClient extends EventEmitter {
       capabilities: {
         manageMembers: isAdmin,
         editInfo: !!self && (isAdmin || meta.restrict === false),
+        changePhoto: isAdmin && !isCommunityGroup(meta),
       },
       hasPhoto: photoUrl === null ? null : !!photoUrl,
       photoLookupStatus: photoUrl === null ? 'unavailable' : 'confirmed',
@@ -6713,6 +6736,78 @@ export class BaileysClient extends EventEmitter {
       participants: results,
       ...counts,
       group: this.groupView(meta, own),
+    };
+  }
+
+  /**
+   * Join a group by its invite code or `chat.whatsapp.com/…` link (Baileys
+   * `groupAcceptInvite`): WhatsApp adds this account and answers the group jid.
+   * The conversation row is written here (ingest only), like a created group —
+   * WhatsApp's own groups.upsert may or may not reach a joiner. An invalid or
+   * expired code, or a group that refuses us, comes back as a group-call error;
+   * already being in is idempotent (WhatsApp answers the jid, nothing to undo).
+   */
+  async joinGroup(
+    invite: unknown,
+    request: MessageMutationRequest & { expectedGroupId?: string } = {}
+  ): Promise<GroupJoinResult> {
+    const code = parseGroupInvite(invite);
+    const sock = this.connectedSocket();
+    const classes = { forbidden: 'invite_not_allowed', unavailable: 'group_unavailable' };
+    const expected = request.expectedGroupId;
+    if (expected) {
+      const invitedGroup = await this.groupCall('reading the group invite', expected,
+        () => sock.groupGetInviteInfo(code), classes);
+      if (invitedGroup?.id !== expected) {
+        throw new GroupActionError('The invite does not match the selected group', 409, 'invite_group_mismatch');
+      }
+      if (this.sock !== sock || !this.isConnected()) {
+        throw new GroupActionError('The WhatsApp session changed before accepting the invite', 503, 'disconnected');
+      }
+    }
+    const answer = await this.groupCall(
+      'joining the group by invite',
+      '@g.us',
+      () => sock.groupAcceptInvite(code),
+      classes
+    );
+    const joined = normalizeGroupJid(answer);
+    if (!joined || answer !== joined || (expected && expected !== joined) ||
+        this.sock !== sock || !this.isConnected()) {
+      throw new GroupActionError(
+        'WhatsApp did not confirm the group: read the communities before retrying',
+        409,
+        'change_not_confirmed'
+      );
+    }
+    const meta = await this.fetchGroupMetadata(joined, true).catch((e: any) => {
+      this.logger.warn(`metadata of joined group ${joined} unavailable: ${e?.message || e}`);
+      return null;
+    });
+    const own = await this.ownIds();
+    if (this.sock !== sock || !this.isConnected()) {
+      throw new GroupActionError(
+        'The WhatsApp session changed after accepting the invite; check membership before retrying',
+        409,
+        'change_not_confirmed'
+      );
+    }
+    const group = meta?.id === joined ? meta : null;
+    let conversationId: string | null = null;
+    if (this.ingest) {
+      conversationId =
+        (await recordGroupConversation(group ?? { id: joined }, { activityAt: new Date() }).catch((e: any) => {
+          this.logger.warn(`group ${joined} joined but not recorded: ${e?.message || e}`);
+          return undefined;
+        })) ?? null;
+    }
+    this.logger.info(`Group joined ${joined}${request.actor ? ` by ${request.actor}` : ''}`);
+    return {
+      groupId: this.normalizeJid(joined),
+      conversationId,
+      subject: group?.subject || '',
+      persisted: !!conversationId,
+      group: group ? this.groupView(group, own) : null,
     };
   }
 
@@ -6980,6 +7075,64 @@ export class BaileysClient extends EventEmitter {
       group: refreshed ? this.groupView(refreshed, own) : null,
       ...(inviteRequired ? { inviteRequired } : {}),
     };
+  }
+
+  /**
+   * Set the group's icon (POST /groups/photo): admins only — the same
+   * capability as the settings, because `restrict` locks the icon too. The
+   * bytes are decoded and sniffed exactly like an own-profile photo and the
+   * write is confirmed by picture identity.
+   */
+  async setGroupPhoto(
+    groupId: string,
+    input: { imageBase64?: unknown; mimeType?: unknown } | (() => Promise<{ imageBase64: string; mimeType: string }>),
+    request: MessageMutationRequest = {}
+  ): Promise<{ groupId: string; photo: ProfilePhotoOutcome; mimeType: string; bytes: number }> {
+    const raw = parseGroupJid(groupId);
+    const socket = this.connectedSocket();
+    const assertCurrent = () => {
+      if (this.sock !== socket || !this.isConnected()) {
+        throw new ProfileError('PROFILE_DISCONNECTED', 'The WhatsApp session changed during the group photo update');
+      }
+    };
+    const authorize = async () => {
+      assertCurrent();
+      const meta = await this.groupMetadataForAction(raw);
+      const own = await this.ownIds();
+      assertCurrent();
+      if (meta.id !== raw) {
+        throw new GroupActionError('WhatsApp returned metadata for a different group', 502, 'group_metadata');
+      }
+      const capabilities = this.checkGroupAccess(meta, own, raw);
+      if (!capabilities.changeSettings) {
+        throw new GroupActionError(
+          `Only admins can change the photo of ${raw}`,
+          403,
+          'not_group_admin'
+        );
+      }
+    };
+    await authorize();
+    const photo = typeof input === 'function' ? await input() : input;
+    assertCurrent();
+    const provider = this.ownProfileProvider();
+    const write = provider.updateProfilePicture;
+    if (write) {
+      provider.updateProfilePicture = async (jid, bytes) => {
+        assertCurrent();
+        await write(jid, bytes);
+      };
+    }
+    const read = provider.profilePictureIdentity;
+    if (read) {
+      provider.profilePictureIdentity = jid => {
+        assertCurrent();
+        return read(jid);
+      };
+    }
+    const result = await setPhotoForJid(provider, raw, photo, {}, authorize);
+    this.logger.info(`Group ${raw} photo set${request.actor ? ` by ${request.actor}` : ''}`);
+    return { groupId: this.normalizeJid(raw), ...result };
   }
 
   /**
@@ -7263,13 +7416,19 @@ export class BaileysClient extends EventEmitter {
   }
 
   /** Every group of a community (`<sub_groups>`); null when WhatsApp did not answer it. */
-  private async linkedGroupsOf(raw: string): Promise<LinkedGroupEntry[] | null> {
+  private async linkedGroupsOf(raw: string, includeInviteCodes = false): Promise<LinkedGroupEntry[] | null> {
     try {
-      const answer = await this.connectedSocket().communityFetchLinkedGroups(raw);
+      const socket = this.connectedSocket();
+      const answer = await socket.communityFetchLinkedGroups(raw);
       if (!answer || answer.communityJid !== raw || !Array.isArray(answer.linkedGroups)) {
         return null;
       }
-      return answer.linkedGroups;
+      const codes = includeInviteCodes ? await linkedGroupCodes(socket, raw) : new Map<string, string>();
+      if (this.sock !== socket || !this.isConnected()) return null;
+      return answer.linkedGroups.map(entry => {
+        const code = entry.id ? codes.get(entry.id) : undefined;
+        return code ? { ...entry, code } : entry;
+      });
     } catch (e: any) {
       this.logger.warn(`linked groups of ${raw} unavailable: ${e?.message || e}`);
       return null;
@@ -7281,7 +7440,7 @@ export class BaileysClient extends EventEmitter {
     participating: GroupMetadata[],
     own: string[]
   ): Promise<CommunityView> {
-    const linked = await this.linkedGroupsOf(meta.id);
+    const linked = await this.linkedGroupsOf(meta.id, !!ownParticipant(meta, own));
     return communityView(meta, participating, linked, group => ownParticipant(group, own));
   }
 

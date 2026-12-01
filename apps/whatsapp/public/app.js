@@ -354,33 +354,37 @@ function chatMatchesFilter(chat, filter) {
   return true;
 }
 const avatarFailures = new Set(); // QA #82: el 404 de un chat sin foto se re-pedía en cada repintado
+const updatedGroupPhotos = new Map();
+function groupPhotoUrl(account, chat) {
+  const updated = updatedGroupPhotos.get(JSON.stringify([account, chat]));
+  return updated ? `/api/chats/${encodeURIComponent(chat)}/avatar?account=${encodeURIComponent(account)}&freshGroupPhoto=1&v=${updated}` : null;
+}
+function groupPhotoChanged(account, chat) {
+  updatedGroupPhotos.set(JSON.stringify([account, chat]), Date.now());
+  if (state.account !== account) return;
+  if (state.chat === chat) setConversationAvatar(state.selectedChat);
+  renderChats();
+}
 function chatAvatar(chat) {
   const avatar = node('span', 'avatar');
-  const key = String(chat.id ?? '');
-  const url = avatarFailures.has(key) ? null : messageRenderer?.safeMessageUrl(chat.avatarUrl || chat.avatar_url);
+  const photo = groupPhotoUrl(state.account, chat.id) || chat.avatarUrl || chat.avatar_url;
+  const key = JSON.stringify([state.account, chat.id, photo]);
+  const url = avatarFailures.has(key) ? null : messageRenderer?.safeMessageUrl(photo);
   if (url) { const image = node('img', 'chat-avatar-image'); image.src = url; image.alt = ''; image.loading = 'lazy'; image.onerror = () => { if (key) avatarFailures.add(key); avatar.replaceChildren(); avatar.textContent = chatInitials(chat); }; avatar.append(image); }
   else avatar.textContent = chatInitials(chat);
   return avatar;
 }
 // UX #45.2: la inicial es un grapheme completo (una bandera son dos code points).
-// app.js es script clásico y no puede importar public/text-initials.mjs: mismo criterio aquí.
-const chatGraphemes = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('es', {granularity: 'grapheme'}) : null;
-function chatGraphemesOf(value) {
-  return chatGraphemes ? [...chatGraphemes.segment(value)].map(grapheme => grapheme.segment) : [...value];
-}
+// DGX-2011: las iniciales vienen de la unidad canónica (index.html carga
+// /shared/avatar-unit.js antes de este script clásico).
 function chatInitials(chat) {
-  const value = String(chat?.name || chat?.id || 'SocialMedia').trim();
-  const parts = value.split(/\s+/).filter(Boolean);
-  if (!parts.length) return 'S';
-  return (parts.length > 1
-    ? chatGraphemesOf(parts[0])[0] + chatGraphemesOf(parts[1])[0]
-    : chatGraphemesOf(parts[0]).slice(0, 2).join('')).toLocaleUpperCase();
+  return AvatarUnit.initialsOf(String(chat?.name || chat?.id || 'SocialMedia'), 'S');
 }
 function setConversationAvatar(chat = null) {
   const avatar = document.querySelector('.conversation-avatar');
   if (!avatar) return;
   avatar.replaceChildren();
-  const url = messageRenderer?.safeMessageUrl(chat?.avatarUrl || chat?.avatar_url);
+  const url = messageRenderer?.safeMessageUrl(groupPhotoUrl(state.account, chat?.id) || chat?.avatarUrl || chat?.avatar_url);
   if (url) {
     const image = node('img', 'conversation-avatar-image');
     image.src = url;
@@ -1386,7 +1390,7 @@ $('record').onclick = async () => {
 $('recording-stop').onclick = () => { if (state.recorder?.state === 'recording') state.recorder.stop(); }; $('recording-cancel').onclick = cancelRecording; $('recording-send').onclick = async () => { if (!state.blob || state.busy || !canSendToChat()) return; const ctx = context(); const blob = state.blob; const token = state.recordingToken; state.recordingSendToken ||= crypto.randomUUID(); try { const data = await base64(blob); if (!current(ctx) || token !== state.recordingToken) return; await sendPayload('/api/upload', {name:`nota-de-voz.${blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm'}`,mimeType:blob.type,data,voice:true,sendToken:state.recordingSendToken}, cancelRecording); } catch (err) { if (current(ctx)) error(err.message); } };
 function toggleAI(open) { $('ai-panel').hidden = !open; $('ai-toggle').setAttribute('aria-expanded', String(open)); if (open) closeRailPanels(['ai']); assistant?.setOpen(open); if (!open) $('ai-toggle').focus(); }
 $('ai-toggle').onclick = () => toggleAI($('ai-panel').hidden); $('ai-close').onclick = () => toggleAI(false); document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('ai-panel').hidden) toggleAI(false); });
-const featureReady = Promise.all([historyReady, mediaReady, photoEditorReady]).then(() => import('./features-ui.mjs')).then(({installFeatureUI}) => { featureUI = installFeatureUI({state, api, query, renderChats, loadChats, loadMessages, showHistoricalMessage, selectChat, getMessages: () => state.messages, getChats: () => state.chats, showError: error, isMessagePinned: id => pinnedUI?.has(id) === true, onPinsChange: () => pinnedUI?.refresh({force: true}), openCamera: () => canSendToChat() ? cameraController?.open() : error('El envío está desactivado.'), openStickerEditor: (file, onApply) => photoEditor?.open(file, onApply, {mode: 'sticker'}), stageFiles: stageSelectedFiles, onOpen: () => closeRailPanels(['features', 'settings'])}); return featureUI; }).catch(err => { error(`No se pudo cargar la interfaz de funciones: ${err.message}`); return null; });
+const featureReady = Promise.all([historyReady, mediaReady, photoEditorReady]).then(() => import('./features-ui.mjs')).then(({installFeatureUI}) => { featureUI = installFeatureUI({state, api, query, renderChats, loadChats, loadMessages, showHistoricalMessage, selectChat, getMessages: () => state.messages, getChats: () => state.chats, showError: error, onGroupPhotoChanged: groupPhotoChanged, groupPhotoUrl, isMessagePinned: id => pinnedUI?.has(id) === true, onPinsChange: () => pinnedUI?.refresh({force: true}), openCamera: () => canSendToChat() ? cameraController?.open() : error('El envío está desactivado.'), openStickerEditor: (file, onApply) => photoEditor?.open(file, onApply, {mode: 'sticker'}), stageFiles: stageSelectedFiles, onOpen: () => closeRailPanels(['features', 'settings'])}); return featureUI; }).catch(err => { error(`No se pudo cargar la interfaz de funciones: ${err.message}`); return null; });
 const chatSelectionReady = featureReady.then(() => import('./chat-selection.mjs')).then(({installChatSelection}) => installChatSelection({
   getScope: () => JSON.stringify([state.account, state.version, featureUI?.isFeatureView?.()]),
   getAccount: () => state.account, getChats: () => state.chats, canModify: () => state.sending,
@@ -1413,7 +1417,7 @@ function closeRailPanels(except = []) {
 }
 document.querySelector('.rail-settings')?.addEventListener('toggle', event => { if (event.target.open) closeRailPanels(['settings']); });
 const communitiesReady = import('./communities-ui.mjs').then(({installCommunitiesUI}) => {
-  communitiesUI = installCommunitiesUI({getAccount: () => state.account, api, selectChat, getChats: () => state.chats, showError: error, onOpen: () => closeRailPanels(['communities'])});
+  communitiesUI = installCommunitiesUI({getAccount: () => state.account, api, selectChat, getChats: () => state.chats, loadChats, sendingEnabled: () => state.sending, showError: error, onOpen: () => closeRailPanels(['communities'])});
   return communitiesUI;
 }).catch(err => { error(`No se pudo cargar Comunidades: ${err.message}`); return null; });
 const profileReady = import('./profile-ui.mjs').then(({installProfileUI}) => { profileUI = installProfileUI({getAccount: () => state.account, api, onOpen: () => closeRailPanels(['profile'])}); return profileUI; }).catch(err => { error(`No se pudo cargar el perfil: ${err.message}`); return null; });

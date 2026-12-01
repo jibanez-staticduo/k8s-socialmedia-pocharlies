@@ -2,7 +2,7 @@
   "schemaVersion": "2.0",
   "service": "socialmedia",
   "digestAlgorithm": "sha256",
-  "digest": "sha256:bbb4a52acc28d4718e14d20593f9628abd57fcb4770c2b563375666c087070d2",
+  "digest": "sha256:fc80f1818ce8e37d2b12f75d377df919da73a272fb6f3e4ee364523590bc5ea1",
   "tools": [
     {
       "name": "social_approve_draft",
@@ -8642,7 +8642,7 @@
     {
       "name": "social_manage_group",
       "title": "Manage group",
-      "description": "Create a group, change its subject, description or settings, or add, remove, promote or demote participants (WhatsApp). Members see every change. People an add cannot reach because of their privacy come back in inviteRequired: invite them with social_invite_to_group.",
+      "description": "Create a group, change its subject, description or settings, set its icon (action setPhoto with photoUrl), or add, remove, promote or demote participants (WhatsApp). Members see every change. People an add cannot reach because of their privacy come back in inviteRequired: invite them with social_invite_to_group.",
       "effect": "destructive",
       "authScope": "social.write",
       "capability": "groups.manage",
@@ -8680,11 +8680,16 @@
             "enum": [
               "create",
               "update",
+              "setPhoto",
               "addParticipants",
               "removeParticipants",
               "promoteParticipants",
               "demoteParticipants"
             ]
+          },
+          "photoUrl": {
+            "type": "string",
+            "description": "setPhoto only: public HTTP(S) URL of the new group icon (JPEG, PNG or WebP, up to 8 MB, no redirects)."
           },
           "subject": {
             "type": "string",
@@ -8769,6 +8774,21 @@
                     "restrict"
                   ]
                 }
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "action": {
+                  "const": "setPhoto"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "target",
+                "photoUrl"
               ]
             }
           },

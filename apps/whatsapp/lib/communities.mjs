@@ -1,5 +1,15 @@
 import { fail } from './security.mjs';
 
+const inviteCode = /^[A-Za-z0-9_-]{6,128}$/;
+const inviteLink = /^(?:https?:\/\/)?(?:www\.)?chat\.whatsapp\.com\/([A-Za-z0-9_-]{6,128})\/?(?:[?#].*)?$/i;
+
+export function groupInvite(value) {
+  const invite = boundedText(value, 'WhatsApp group invite', 2048);
+  const code = inviteLink.exec(invite)?.[1] ?? invite;
+  if (!inviteCode.test(code)) throw fail(400, 'Invalid WhatsApp group invite');
+  return code;
+}
+
 export function communityJid(value, status = 400) {
   if (typeof value !== 'string' || value.length > 128 || !/^\d+(?:-\d+)?@g\.us$/.test(value)) {
     throw fail(status, 'Invalid community or group identifier');
@@ -64,5 +74,10 @@ export function publicCommunityList(value) {
 
 export function publicLinkedGroups(value) {
   if (!Array.isArray(value)) throw fail(502, 'Invalid linked groups');
-  return value.map(publicGroup);
+  return value.map(group => ({
+    ...publicGroup(group),
+    joined: typeof group.joined === 'boolean' ? group.joined : null,
+    inviteCode: group.joined === false && typeof group.inviteCode === 'string' && inviteCode.test(group.inviteCode)
+      ? group.inviteCode : null,
+  }));
 }

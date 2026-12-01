@@ -85,3 +85,25 @@ test('archived linked group outside loaded chats opens by account-scoped DB id f
   assert.equal(resolveLinkedGroupChat({ ...group, chatId: null }, []), null);
   assert.equal(resolveLinkedGroupChat({ ...group, chatId: '  ' }, []), null);
 });
+
+test('join sends the invited group and discards a response after switching accounts', async () => {
+  const groupId = '120363000000002@g.us';
+  let account = 'secondary';
+  let complete;
+  const client = createCommunityClient({
+    getAccount: () => account,
+    api: (path, body) => {
+      assert.equal(path, '/api/groups/join');
+      assert.deepEqual(body, { account: 'secondary', invite: 'AbCd1234', groupId });
+      return new Promise(resolve => { complete = resolve; });
+    },
+  });
+  const pending = client.join(' AbCd1234 ', groupId);
+  account = 'personal';
+  client.accountChanged();
+  account = 'secondary';
+  client.accountChanged();
+  complete({ account, groupId, confirmed: true });
+  assert.equal(await pending, null);
+  assert.equal(resolveLinkedGroupChat({ id: groupId, joined: false, chatId: `secondary:${groupId}` }, []), null);
+});

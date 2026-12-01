@@ -34,13 +34,20 @@ const request = (path, extra = {}) => ({url: new URL(path, 'https://social.test'
 test('private endpoints, navigation, unknown paths, external URLs and mutations bypass the worker', () => {
   const w = worker();
   for (const req of [request('/api/avatar.png'), request('/auth/login.js'), request('/api'), request('/auth'),
-    request('/private.png'), request('/other/module.mjs'), request('/'), request('/index.html'),
+    request('/private.png'), request('/other/module.mjs'), request('/shared/private.js'), request('/'), request('/index.html'),
     request('/app.js', {mode: 'navigate'}), request('https://other.test/app.js'), request('/app.js', {method: 'POST'})]) {
     const event = w.dispatch('fetch', req);
     assert.equal(event.response, undefined, req.url);
     assert.equal(event.waits.length, 0);
   }
   assert.equal(w.calls.length, 0);
+});
+
+test('canonical avatar script is served through the static code cache', async () => {
+  const w = worker({cached: new Response('offline-avatar'), fetcher: async () => {throw Error('offline');}});
+  const event = w.dispatch('fetch', request('/shared/avatar-unit.js'));
+  assert.equal(await (await event.response).text(), 'offline-avatar');
+  await Promise.all(event.waits);
 });
 
 test('stale-while-revalidate icons return the hit while waitUntil covers fetch and cache.put', async () => {

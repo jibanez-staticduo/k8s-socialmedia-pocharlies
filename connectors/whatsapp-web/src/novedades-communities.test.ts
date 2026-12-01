@@ -216,8 +216,30 @@ test('detail projects linked groups without provider owner or participant data',
   });
   const detail = await service.detail(communityId);
   assert.deepEqual(detail.linkedGroups, [
-    { id: groupId, name: 'Group', participantCount: 12, createdAt: 100 },
+    { id: groupId, name: 'Group', participantCount: 12, createdAt: 100, joined: true, inviteCode: null },
   ]);
+});
+
+test('detail gives only a community member the invite for a group they have not joined', async () => {
+  const { service, socket, community } = fixture();
+  socket.communityFetchLinkedGroups = async () => ({
+    communityJid: communityId,
+    linkedGroups: [{ id: groupId, subject: 'Group' }],
+  });
+  socket.groupFetchAllParticipating = async () => ({ [communityId]: community });
+  let calls = 0;
+  socket.query = async () => {
+    calls += 1;
+    return { tag: 'iq', attrs: {}, content: [{ tag: 'sub_groups', attrs: {}, content: [
+      { tag: 'group', attrs: { id: groupId.split('@')[0], code: 'AbCd1234' } },
+    ] }] };
+  };
+  const detail = await service.detail(communityId);
+  assert.equal(detail.linkedGroups[0].joined, false);
+  assert.equal(detail.linkedGroups[0].inviteCode, 'AbCd1234');
+  community.participants = [];
+  assert.equal((await service.detail(communityId)).linkedGroups[0].inviteCode, null);
+  assert.equal(calls, 1);
 });
 
 test('failed post-write metadata refresh reports uncertain result and does not repeat write', async () => {
