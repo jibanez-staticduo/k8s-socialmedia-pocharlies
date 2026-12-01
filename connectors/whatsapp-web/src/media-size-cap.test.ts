@@ -18,17 +18,17 @@ test('declaredMediaBytes reads fileLength from any media content', () => {
   assert.equal(declaredMediaBytes(text), 0);
 });
 
-test('inboundMediaMaxBytes defaults to 512 MiB and honors the env override', () => {
+test('inboundMediaMaxBytes defaults to 128 MiB and honors the env override', () => {
   const saved = process.env.WA_MAX_INBOUND_MEDIA_BYTES;
   try {
     delete process.env.WA_MAX_INBOUND_MEDIA_BYTES;
-    assert.equal(inboundMediaMaxBytes(), 512 * 1024 * 1024);
+    assert.equal(inboundMediaMaxBytes(), 128 * 1024 * 1024);
     process.env.WA_MAX_INBOUND_MEDIA_BYTES = '1024';
     assert.equal(inboundMediaMaxBytes(), 1024);
     process.env.WA_MAX_INBOUND_MEDIA_BYTES = 'nope';
-    assert.equal(inboundMediaMaxBytes(), 512 * 1024 * 1024);
+    assert.equal(inboundMediaMaxBytes(), 128 * 1024 * 1024);
     process.env.WA_MAX_INBOUND_MEDIA_BYTES = '0';
-    assert.equal(inboundMediaMaxBytes(), 512 * 1024 * 1024);
+    assert.equal(inboundMediaMaxBytes(), 128 * 1024 * 1024);
   } finally {
     if (saved === undefined) delete process.env.WA_MAX_INBOUND_MEDIA_BYTES;
     else process.env.WA_MAX_INBOUND_MEDIA_BYTES = saved;

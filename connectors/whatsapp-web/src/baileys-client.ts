@@ -813,7 +813,8 @@ const OWN_MUTATION_ECHO_MS = 30_000;
  * buffering one OOM-killed this pod (SC-6631, MCPBackendOOMKilled 2026-11-25);
  * oversized media is skipped, never downloaded.
  */
-const WA_INBOUND_MEDIA_DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
+const WA_INBOUND_MEDIA_DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
+const INBOUND_MEDIA_BUFFER = Symbol('inbound media buffering');
 
 export function inboundMediaMaxBytes(): number {
   // CONTRACT: env.whatsapp-connector.max-inbound-media.v1
@@ -1711,7 +1712,7 @@ export class BaileysClient extends EventEmitter {
     process.env.WA_AUDIO_PREEMIT_TIMEOUT_MS || '15000',
     10
   );
-  private mediaPersistenceLocks = new Map<string, Promise<void>>();
+  private mediaPersistenceLocks = new Map<string | symbol, Promise<void>>();
 
   // me — populated on `connection.update { connection: 'open' }`
   private meJid: string | null = null;
@@ -3385,7 +3386,7 @@ export class BaileysClient extends EventEmitter {
    * it on the NATS event) or null when the download failed/was empty — the
    * historical fire-and-forget callers simply ignore the return value.
    */
-  private async withMediaPersistenceLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  private async withMediaPersistenceLock<T>(key: string | symbol, task: () => Promise<T>): Promise<T> {
     this.mediaPersistenceLocks ??= new Map();
     const previous = this.mediaPersistenceLocks.get(key);
     let release!: () => void;
@@ -3503,7 +3504,9 @@ export class BaileysClient extends EventEmitter {
           fileName: existing.rows[0].file_name,
         };
       }
-      return this.downloadAndStoreMediaUnlocked(msg, messageId, messageType, caption);
+      return this.withMediaPersistenceLock(INBOUND_MEDIA_BUFFER, () =>
+        this.downloadAndStoreMediaUnlocked(msg, messageId, messageType, caption)
+      );
     });
   }
 

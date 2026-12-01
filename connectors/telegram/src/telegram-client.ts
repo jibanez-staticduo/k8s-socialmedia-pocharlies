@@ -751,33 +751,34 @@ export class TelegramClientWrapper extends EventEmitter {
     }
 
     const out: TelegramMessage[] = [];
-    const readHistory = async (signal: AbortSignal): Promise<void> => {
+    await withDownloadDeadline(async signal => {
       const client = telegramReadClient(
         this.client.withParams({ abortSignal: signal }),
         signal
       );
-      for await (const m of client.iterHistory(toMtcutePeer(chatId), params)) {
-        if (forward && m.id <= (afterId ?? 0)) continue;
-        if (!forward && offsetId && m.id >= offsetId) continue;
-        const p = await this.parseMessage(m);
-        if (p) out.push(p);
-        if (out.length === limit) break;
+      const target = toMtcutePeer(chatId);
+      const readHistory = async (peer: typeof target | tl.TypeInputPeer): Promise<void> => {
+        for await (const m of client.iterHistory(peer, params)) {
+          if (forward && m.id <= (afterId ?? 0)) continue;
+          if (!forward && offsetId && m.id >= offsetId) continue;
+          const p = await this.parseMessage(m);
+          if (p) out.push(p);
+          if (out.length === limit) break;
+        }
+      };
+      try {
+        await readHistory(target);
+      } catch (error) {
+        if (!String(error).includes('is not found in local cache')) throw error;
+        for await (const dialog of client.iterDialogs({})) {
+          if (String(dialog.peer.id) !== String(target)) continue;
+          signal.throwIfAborted();
+          out.length = 0;
+          return readHistory(dialog.peer.inputPeer);
+        }
+        throw error;
       }
-    };
-    try {
-      await withDownloadDeadline(readHistory, mediaDeadlineMs());
-    } catch (e) {
-      // SC-1500: peer missing from mtcute's input cache (MtPeerNotFoundError,
-      // "Peer <id> is not found in local cache") — resolve it through the API
-      // (getPeer reindexes the cache) and retry once. A peer Telegram itself
-      // rejects (PEER_ID_INVALID) still propagates: the caller skips that chat
-      // and logs it, which is correct.
-      if (!String(e).includes('is not found in local cache')) throw e;
-      this.logger.warn(`getMessages: reindexing input cache for peer ${chatId} via API`);
-      await this.client.getPeer(toMtcutePeer(chatId));
-      out.length = 0;
-      await withDownloadDeadline(readHistory, mediaDeadlineMs());
-    }
+    }, mediaDeadlineMs());
     return out;
   }
 

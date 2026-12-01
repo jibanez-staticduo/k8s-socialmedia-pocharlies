@@ -9,6 +9,9 @@ const root = fileURLToPath(new URL('../public/', import.meta.url));
 const streams = new Map([['personal', new Set()], ['secondary', new Set()]]);
 const messages = new Map([['personal', ['Inicial personal']], ['secondary', ['Inicial secundaria']]]);
 const reads = new Map([['personal', 0], ['secondary', 0]]);
+const rowReads = new Map();
+const listReads = new Map();
+const chat = account => ({id:`${account}-chat`, name:account === 'personal' ? 'Ana' : 'Bruno', preview:messages.get(account)?.at(-1), unread:0});
 const types = {'.html':'text/html', '.js':'text/javascript', '.mjs':'text/javascript', '.css':'text/css', '.svg':'image/svg+xml', '.png':'image/png', '.woff2':'font/woff2'};
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://localhost');
@@ -24,10 +27,16 @@ const server = createServer(async (request, response) => {
     let data = {};
     if (url.pathname === '/api/accounts') data = {accounts:[{id:'personal',label:'Personal'},{id:'secondary',label:'Secundaria'}], sendingEnabled:true};
     if (url.pathname === '/api/chats') {
+      listReads.set(account, (listReads.get(account) || 0) + 1);
       // QA #18: el listado de secondary tarda como el de personal en producción
       // (statement_timeout); el stream no puede depender de él.
       if (account === 'secondary') await new Promise(resolve => setTimeout(resolve, 2000));
-      data = {chats:[{id:`${account}-chat`,name:account === 'personal' ? 'Ana' : 'Bruno',preview:messages.get(account)?.at(-1),unread:0}]};
+      data = {chats:[chat(account)]};
+    }
+    if (url.pathname === '/api/chats/one') {
+      rowReads.set(account, (rowReads.get(account) || 0) + 1);
+      if (url.searchParams.get('chat') !== chat(account).id) { response.writeHead(404).end('{}'); return; }
+      data = {chat:chat(account)};
     }
     if (url.pathname === '/api/messages') {
       reads.set(account, (reads.get(account) || 0) + 1);
@@ -50,8 +59,8 @@ const page = await browser.newPage();
 const pageErrors = [];
 page.on('pageerror', error => pageErrors.push(error.message));
 const origin = `http://127.0.0.1:${server.address().port}`;
-const emit = (account, type = 'message') => {
-  for (const stream of streams.get(account) || []) stream.write(`event: ${type}\ndata: ${JSON.stringify({account, conversation_id:`${account}-chat`})}\n\n`);
+const emit = (account, type = 'message', chatId = chat(account).id) => {
+  for (const stream of streams.get(account) || []) stream.write(`event: ${type}\ndata: ${JSON.stringify({account, conversation_id:chatId})}\n\n`);
 };
 const waitForStream = async account => {
   for (let attempt = 0; attempt < 50 && !streams.get(account)?.size; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
@@ -64,10 +73,18 @@ try {
   await waitForStream('personal');
   await page.waitForTimeout(350); // Let the initial SSE resync settle.
   const beforeBurst = reads.get('personal');
+  const beforeLists = listReads.get('personal');
   messages.get('personal').push('Recibido en directo');
   emit('personal'); emit('personal'); emit('personal', 'chat');
   await page.locator('#messages .message-text').getByText('Recibido en directo', {exact:true}).waitFor({timeout:3000});
   assert.equal(reads.get('personal'), beforeBurst + 1, 'one event burst should make one message request');
+  assert.equal(rowReads.get('personal'), 1);
+  assert.equal(listReads.get('personal'), beforeLists, 'a visible row does not reload the directory');
+
+  messages.get('personal').push('Recibido por alias');
+  emit('personal', 'message', 'personal-PN-alias');
+  await page.locator('#messages .message-text').getByText('Recibido por alias', {exact:true}).waitFor({timeout:3000});
+  assert.equal(listReads.get('personal'), beforeLists + 1, 'a hidden alias falls back to the full refresh');
 
   await page.getByRole('button', {name:'Cuenta de WhatsApp: Secundaria'}).click();
   // QA #18: el stream de la cuenta nueva se abre aunque su listado tarde 2 s.

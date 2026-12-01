@@ -81,13 +81,15 @@ let liveUpdates = null;
 const liveReady = import('./live-updates.mjs').then(({createLiveUpdates}) => {
   liveUpdates = createLiveUpdates({onHint: hint => featureUI?.reactionHint?.(hint), refresh: async ({account, hidden, conversations}) => {
     if (account !== state.account) return;
-    const refreshOpenChat = !hidden && (!conversations || conversations.includes(state.chat));
-    await Promise.all([
-      conversations ? refreshChatRows(conversations) : loadChats({background: true}),
-      refreshOpenChat ? loadMessages() : null,
-      refreshOpenChat ? pinnedUI?.refresh() : null,
-      refreshOpenChat ? refreshSendPermission() : null,
-    ]);
+    const selected = context();
+    const updateOpenChat = () => !hidden && current(selected)
+      ? Promise.all([loadMessages(), pinnedUI?.refresh(), refreshSendPermission()])
+      : null;
+    if (!conversations || conversations.includes(selected.chat)) {
+      await Promise.all([conversations ? refreshChatRows(conversations) : loadChats({background: true}), updateOpenChat()]);
+    } else if (await refreshChatRows(conversations) === false) {
+      await updateOpenChat();
+    }
   }});
 });
 const state = {account: '', chat: '', chats: [], messages: [], historyMode: false, historyCursor: null, historyInitialized: false, loadingOlder: false, chatFilter: 'all', chatSearch: '', chatRequestToken: 0, messageRequestToken: 0, selectedChat: null, sending: false, version: 0, busy: false, suggesting: false, signature: '', drafts: new Map(), outgoing: new Map(), pollSelections: new Map(), pollSubmitted: new Map(), pollDirty: new Set(), pollAttempts: new Map(), pollBusy: new Set(), recorder: null, stream: null, blob: null, recordingUrl: '', recordingToken: 0, recordingSendToken: null};
@@ -587,7 +589,7 @@ async function loadChats({background = false} = {}) {
   try { return await run; } finally { chatLoads.delete(scope); }
 }
 async function refreshChatRows(conversations) {
-  if (!state.account || state.chatSearch) return;
+  if (!state.account || state.chatSearch) return false;
   const account = state.account;
   const archived = featureUI?.isFeatureView?.() === 'archived';
   const scope = `${account}:${archived}`;
@@ -595,22 +597,24 @@ async function refreshChatRows(conversations) {
   const inScope = () => state.account === account && !state.chatSearch
     && state.chatRequestToken === token && state.chatListScope === scope
     && (featureUI?.isFeatureView?.() === 'archived') === archived;
-  if (!inScope() || state.chatLoading) return loadChats({background: true});
+  const reload = async () => { await loadChats({background: true}); return false; };
+  if (!inScope() || state.chatLoading) return reload();
   const { mergeChatRows } = await import('./chat-directory.mjs');
   try {
     const rows = await Promise.all(conversations.map(async chat => {
       const params = new URLSearchParams({account, chat, ...(archived ? {archived: 'only'} : {})});
       return (await api(`/api/chats/one?${params}`)).chat;
     }));
-    if (!inScope()) return;
+    if (!inScope()) return true;
     const chats = mergeChatRows(state.chats, rows);
-    if (!chats) return loadChats({background: true});
+    if (!chats) return reload();
     state.chats = chats;
     chatCache.set(scope, {chats});
     featureUI?.chatsChanged?.(chats);
     renderChats();
+    return true;
   } catch {
-    if (inScope()) await loadChats({background: true});
+    return inScope() ? reload() : true;
   }
 }
 // UX #62.2: el buscador del lateral busca en el servidor (antes solo filtraba la

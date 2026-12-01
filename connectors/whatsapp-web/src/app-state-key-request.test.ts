@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { proto } from '@whiskeysockets/baileys';
 import { extractMissingKeyIds, requestMissingAppStateKeys } from './app-state-key-request';
 
 test('extracts the base64 key ids of a Baileys park line (pino obj + msg)', () => {
@@ -40,7 +41,9 @@ test('relays the request to the primary device once per key, with the decoded ke
     relayMessage: async (jid: string, content: any, options: any) => {
       sent.push({
         jid,
-        keyIds: content.protocolMessage.appStateSyncKeyRequest.keyIds,
+        keyIds: (proto.Message.decode(proto.Message.encode(content).finish())
+          .protocolMessage?.appStateSyncKeyRequest?.keyIds ?? [])
+          .map(({keyId}) => Buffer.from(keyId ?? [])),
         category: options.additionalAttributes?.category,
       });
       return 'MSGID';

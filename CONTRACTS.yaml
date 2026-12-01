@@ -2636,7 +2636,7 @@ contracts:
   files:
   - connectors/whatsapp-web/src/baileys-client.ts
   status: active
-  note: 'SC-6631. Byte cap for one inbound WhatsApp media download (default 512 MiB; unset,
+  note: 'SC-6631. Byte cap for one inbound WhatsApp media download (default 128 MiB; unset,
     0 or invalid keeps the default). Media whose declared fileLength exceeds it is skipped
     with a warn and stored without attachment; the stream is cut at the same cap when the
     metadata lies. Before this the whole media was buffered without limit and one large

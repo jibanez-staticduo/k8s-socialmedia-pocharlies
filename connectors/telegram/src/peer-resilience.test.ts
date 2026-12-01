@@ -73,17 +73,16 @@ test('getDialogs returns the dialogs read so far when Telegram rejects a peer mi
   assert.ok(wrapper.warnings.length > 0, 'the early stop must be logged');
 });
 
-test('getMessages reindexes the input cache (getPeer) and retries when the peer is not in the local cache', async () => {
+test('getMessages retries a cold numeric peer with the input peer from the dialog', async () => {
   const resolved: unknown[] = [];
-  let attempts = 0;
+  const inputPeer = { _: 'inputPeerUser', userId: 1817033353 };
   const client: Record<string, unknown> = {
-    getPeer: async (peer: unknown) => {
-      resolved.push(peer);
-      return { type: 'user', id: 1817033353 };
+    iterDialogs: async function* () {
+      yield { peer: { id: 1817033353, inputPeer } };
     },
-    iterHistory: async function* () {
-      attempts += 1;
-      if (attempts === 1) throw cacheMiss(1817033353);
+    iterHistory: async function* (peer: unknown) {
+      resolved.push(peer);
+      if (peer !== inputPeer) throw cacheMiss(1817033353);
       yield { id: 42 };
     },
   };
@@ -100,7 +99,7 @@ test('getMessages reindexes the input cache (getPeer) and retries when the peer 
     out.map(m => m.telegramMessageId),
     ['42']
   );
-  assert.equal(resolved.length, 1, 'the peer must be resolved once via the API');
+  assert.deepEqual(resolved, [1817033353, inputPeer]);
 });
 
 test('getMessages still propagates a peer Telegram truly rejects (PEER_ID_INVALID) — the caller skips that chat', async () => {

@@ -65,9 +65,9 @@ export async function requestMissingAppStateKeys(
         {
           protocolMessage: {
             type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
-            appStateSyncKeyRequest: { keyIds: [Buffer.from(id, 'base64')] },
+            appStateSyncKeyRequest: { keyIds: [{ keyId: Buffer.from(id, 'base64') }] },
           },
-        } as proto.IMessage,
+        },
         { messageId, userJid: sock.user?.id || primaryJid }
       );
       log(`app-state key ${id}: relaying request to the primary device`);
