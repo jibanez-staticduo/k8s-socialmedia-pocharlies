@@ -115,11 +115,6 @@ export function loadAccounts(
       const accessToken = env[`${prefix}ACCESS_TOKEN`] || '';
       const businessAccountId = env[`${prefix}BUSINESS_ACCOUNT_ID`] || '';
 
-      if (!accessToken) {
-        logger.warn({ account: name }, `Skipping account — no ${prefix}ACCESS_TOKEN`);
-        continue;
-      }
-
       const config: InstagramConfig = {
         accessToken,
         businessAccountId,
@@ -127,6 +122,15 @@ export function loadAccounts(
         appSecret: env[`${prefix}APP_SECRET`] || fbAppSecret,
         fbAccessToken: env[`${prefix}FB_ACCESS_TOKEN`] || undefined,
       };
+      if (!accessToken) {
+        if (storeEnabled) {
+          accounts.set(name, { name, api: new InstagramAPI(config), config, ready: false });
+          info(`Loaded store-only account ${name} — credential-store ENABLED`);
+        } else {
+          logger.warn({ account: name }, `Skipping account — no ${prefix}ACCESS_TOKEN`);
+        }
+        continue;
+      }
       accounts.set(name, { name, api: new InstagramAPI(config), config });
       logger.info(
         { account: name, businessAccountId, hasFbToken: !!config.fbAccessToken },
@@ -209,10 +213,10 @@ async function registerInstagramIds(
 ): Promise<Map<string, string>> {
   const bizIdToAccount = new Map<string, string>();
   for (const [name, entry] of accounts) {
-    if (entry.ready === false) continue;
     if (entry.config.businessAccountId) {
       bizIdToAccount.set(entry.config.businessAccountId, name);
     }
+    if (entry.ready === false) continue;
     // Fetch the Instagram User ID (user_id) from /me and register it too
     try {
       const meUrl = instagramMeUrl(entry.config.accessToken);
@@ -293,11 +297,16 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
   const verifyToken = configured ? env.WEBHOOK_VERIFY_TOKEN || '' : WEBHOOK_VERIFY_TOKEN;
   // CONTRACT: http.instagram-connector.webhook.v1 — raw-body signature required in every account mode.
   // Meta signs webhooks in both registry and legacy environment account modes.
-  const webhookAccounts = configured ?? new Map([...accounts].map(([name, entry]) => [name, {
-    ready: entry.ready ?? Boolean(entry.config.accessToken),
-    config: entry.config,
-  }]));
-  if (configured) app.use('/webhook', webhookAuthorization(webhookAccounts, bizIdToAccount, verifyToken));
+  const hasStoreOnlyAccount = Boolean(credentialStore) && [...accounts.values()]
+    .some(entry => entry.ready === false && Boolean(entry.config.businessAccountId));
+  if (configured || hasStoreOnlyAccount) {
+    const webhookAccounts = new Map([...accounts].map(([name, entry]) => [name, {
+      ready: (entry.ready ?? Boolean(entry.config.accessToken)) ||
+        (Boolean(credentialStore) && Boolean(entry.config.businessAccountId)),
+      config: entry.config,
+    }]));
+    app.use('/webhook', webhookAuthorization(webhookAccounts, bizIdToAccount, verifyToken));
+  }
 
   // Webhook routes — shared endpoint, routes by business account ID in payload
   app.use(
@@ -328,6 +337,10 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
     }
     const results: Record<string, unknown> = {};
     for (const [name, entry] of accounts) {
+      if (entry.ready === false) {
+        results[name] = { status: 'no_credential' };
+        continue;
+      }
       try {
         const profile = await entry.api.getProfile();
         results[name] = {
@@ -365,8 +378,9 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
 
   function getAccount(name: string): AccountEntry | undefined {
     if (configured) return accounts.get(name);
-    return accounts.get(name.toLowerCase()) ||
+    const entry = accounts.get(name.toLowerCase()) ||
       (accounts.size === 1 ? accounts.values().next().value : undefined);
+    return entry?.ready === false ? undefined : entry;
   }
 
   // === SC-1194 P1: Instagram Login pairing (per-sub) ===

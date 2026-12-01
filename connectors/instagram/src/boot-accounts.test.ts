@@ -238,8 +238,47 @@ test('flag OFF + env vacío → se conserva el abort histórico (C1)', () => {
   assert.match(fatalOff[0], /No valid accounts configured\./);
   const infos: string[] = [];
   const on = loadAccounts({ env: malformed, storeEnabled: true, onFatal: () => {}, info: m => infos.push(m) });
-  assert.equal(on.size, 0);
+  assert.deepEqual([...on.keys()], ['skirmshop', 'barbelpapis']);
+  assert.equal(on.get('skirmshop')?.ready, false);
   assert.ok(infos.some(m => m.includes('credential-store ENABLED')));
+});
+
+test('store-only accounts route signed webhooks to the configured account', async () => {
+  const env = {
+    INSTAGRAM_ACCOUNTS: 'one,two',
+    INSTAGRAM_ONE_BUSINESS_ACCOUNT_ID: 'biz-one',
+    INSTAGRAM_TWO_BUSINESS_ACCOUNT_ID: 'biz-two',
+    INSTAGRAM_ONE_APP_SECRET: 'one-secret',
+    INSTAGRAM_TWO_APP_SECRET: 'two-secret',
+    WEBHOOK_VERIFY_TOKEN: 'verify-token',
+  };
+  const accounts = loadAccounts({ env, storeEnabled: true });
+  const events: string[] = [];
+  const app = await createInstagramApp({
+    env,
+    accounts,
+    credentialStore: new FakeStore(),
+    publisher: { publish(account) { events.push(account); } },
+  });
+  const { server, base } = await listen(app);
+  try {
+    const body = JSON.stringify({ object: 'instagram', entry: [{
+      id: 'biz-two', messaging: [{
+        sender: { id: 'peer-id' }, recipient: { id: 'biz-two' },
+        timestamp: 1700000000000, message: { mid: 'msg-1', text: 'hola' },
+      }],
+    }] });
+    const post = (secret: string) => fetch(`${base}/webhook`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` },
+      body,
+    });
+    assert.equal((await post(env.INSTAGRAM_ONE_APP_SECRET)).status, 401);
+    assert.equal((await post(env.INSTAGRAM_TWO_APP_SECRET)).status, 200);
+    assert.deepEqual(events, ['two']);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 test('C2 no regresión: con cuentas presentes, flag ON y OFF dan el mismo mapa', () => {
