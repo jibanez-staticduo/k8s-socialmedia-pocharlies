@@ -2,7 +2,7 @@ import { GroupMetadataCache } from './group-metadata-cache';
 import { readContactBlocked } from './contact-block';
 import { directReceiptStatus } from './receipt-status';
 import { chatPinState } from './chat-pin-state';
-import { qrPageUrl, whatsappSocketOptions } from './url-config';
+import { publishedWhatsAppWebVersion, qrPageUrl, whatsappSocketOptions } from './url-config';
 import { CommunityService, CommunityError } from './novedades-communities';
 import {
   ingestNovedadesMessage,
@@ -40,7 +40,6 @@ import {
 import {
   default as makeWASocket,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   DisconnectReason,
   downloadMediaMessage,
   WASocket,
@@ -1651,6 +1650,7 @@ export class BaileysClient extends EventEmitter {
   private lastReconnectAt: Date | null = null;
   private initializeStartedAt: Date | null = null;
   private lastQrReminderAt = 0;
+  private lastPublishedWebVersion: Awaited<ReturnType<typeof publishedWhatsAppWebVersion>>;
   private reconnectAttempts = 0;
   private readonly watchdogIntervalMs = parseInt(
     process.env.WA_WATCHDOG_INTERVAL_MS || '60000',
@@ -1827,16 +1827,15 @@ export class BaileysClient extends EventEmitter {
       const authDir = this.authDir();
       await fsp.mkdir(authDir, { recursive: true });
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
-      const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
-        version: [2, 3000, 1015901307] as [number, number, number],
-        isLatest: false,
-      }));
-      this.logger.info(`Baileys WA version=${version.join('.')} latest=${isLatest}`);
+      const publishedVersion = await publishedWhatsAppWebVersion();
+      this.lastPublishedWebVersion = publishedVersion ?? this.lastPublishedWebVersion;
+      const version = this.lastPublishedWebVersion;
+      this.logger.info(`Baileys WA version=${version?.join('.') ?? 'bundled'}`);
       const baileysLogger = pino({ level: 'warn' }) as any;
 
       this.sock = makeWASocket({
         ...whatsappSocketOptions(),
-        version,
+        ...(version ? { version } : {}),
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),

@@ -47,3 +47,21 @@ export function whatsappSocketOptions(env = process.env): { waWebSocketUrl?: str
       }
     : {};
 }
+
+export async function publishedWhatsAppWebVersion(
+  fetchImpl = globalThis.fetch
+): Promise<[number, number, number] | undefined> {
+  try {
+    const response = await fetchImpl('https://web.whatsapp.com/sw.js', {
+      redirect: 'error',
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) return undefined;
+
+    const match = (await response.text()).match(/\\?"client_revision\\?":\s*(\d+)\b/);
+    const revision = Number(match?.[1]);
+    return Number.isSafeInteger(revision) && revision > 0 ? [2, 3000, revision] : undefined;
+  } catch {
+    return undefined;
+  }
+}

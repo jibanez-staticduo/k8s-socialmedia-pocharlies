@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './test-env';
-import { dashboardUrl, qrPageUrl, whatsappSocketOptions } from './url-config';
+import { dashboardUrl, publishedWhatsAppWebVersion, qrPageUrl, whatsappSocketOptions } from './url-config';
 import { notifyDashboard } from '@mcp-socialmedia/shared';
 import { buildManualWhatsAppOpenUrl } from './contact-sync';
 
@@ -53,4 +53,28 @@ test('manual links honor provider base and encode message', () => {
   } finally {
     if (previous === undefined) delete process.env.WHATSAPP_LINK_BASE_URL; else process.env.WHATSAPP_LINK_BASE_URL = previous;
   }
+});
+
+test('reads the published Web revision with a bounded public request', async () => {
+  const version = await publishedWhatsAppWebVersion(async (url, options) => {
+    assert.equal(url, 'https://web.whatsapp.com/sw.js');
+    assert.equal(options?.redirect, 'error');
+    assert.ok(options?.signal instanceof AbortSignal);
+    assert.equal(options?.headers, undefined);
+    return new Response(String.raw`self.__swData=JSON.parse("{\"client_revision\":1056633114}");`);
+  });
+  assert.deepEqual(version, [2, 3000, 1056633114]);
+});
+
+test('handles unavailable and invalid Web metadata', async () => {
+  for (const response of [
+    new Response('{"client_revision":1056633114}', { status: 503 }),
+    new Response('{"different_field":1056633114}'),
+    new Response('{"client_revision":9007199254740993}'),
+  ]) {
+    assert.equal(await publishedWhatsAppWebVersion(async () => response), undefined);
+  }
+  assert.equal(await publishedWhatsAppWebVersion(async () => {
+    throw new DOMException('Timed out', 'TimeoutError');
+  }), undefined);
 });
