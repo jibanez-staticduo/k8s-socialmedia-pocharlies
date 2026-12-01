@@ -109,6 +109,7 @@ export interface ConversationData {
   isGroup: boolean;
   participantCount: number;
   avatarUrl?: string;
+  lastMessageAt?: Date;
 }
 
 export interface ParticipantData {
@@ -529,7 +530,7 @@ export async function ensureConversation(data: ConversationData): Promise<void> 
   const pool = getPool();
   await pool.query(
     `INSERT INTO conversations (id, name, is_group, participant_count, avatar_url, last_message_at, account)
-     VALUES ($1, $2, $3, $4, $5, now(), $6)
+     VALUES ($1, $2, $3, $4, $5, $7, $6)
      ON CONFLICT (id) DO UPDATE SET
        -- A missing Baileys contact name is represented by the JID. Keep a
        -- useful saved/group name, but allow a later real name to replace a
@@ -548,7 +549,8 @@ export async function ensureConversation(data: ConversationData): Promise<void> 
        END,
        participant_count = EXCLUDED.participant_count,
        avatar_url = COALESCE(EXCLUDED.avatar_url, conversations.avatar_url),
-       last_message_at = now(),
+       -- A metadata-only insert has NULL, which GREATEST ignores on conflict.
+       last_message_at = GREATEST(conversations.last_message_at, EXCLUDED.last_message_at),
        updated_at = now()`,
     [
       accountKey(data.id),
@@ -557,6 +559,7 @@ export async function ensureConversation(data: ConversationData): Promise<void> 
       data.participantCount,
       data.avatarUrl || null,
       connectorAccount(),
+      data.lastMessageAt ?? null,
     ]
   );
 }

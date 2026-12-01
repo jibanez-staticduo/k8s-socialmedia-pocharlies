@@ -277,6 +277,42 @@ test('media request hash: fileName only when set (old keys replay the same send)
 // Ingest
 // ---------------------------------------------------------------------------
 
+test('conversation upserts use provider time for live and historical chat messages', async () => {
+  const { calls, restore } = stubPool(route);
+  try {
+    const { client } = makeClient();
+    const live = new Date('2026-10-02T08:00:00Z');
+    const history = new Date('2026-09-01T10:00:00Z');
+    for (const [id, source, timestamp] of [
+      ['LIVE_TIMESTAMP', 'live', live],
+      ['HISTORY_TIMESTAMP', 'baileys_history_sync', history],
+      ['MISSING_TIMESTAMP', 'baileys_history_sync', null],
+    ] as const) {
+      await priv(client).ingestMessage(
+        waMessage({
+          key: { remoteJid: '2222@lid', id, fromMe: false },
+          message: { conversation: 'Synthetic message' },
+          messageTimestamp: timestamp ? timestamp.getTime() / 1000 : undefined,
+        }),
+        { source, publishEvent: false }
+      );
+    }
+    await priv(client).ingestMessage(
+      waMessage({
+        key: { remoteJid: '2222@lid', id: 'REACTION_TIMESTAMP', fromMe: false },
+        message: { reactionMessage: { text: 'ok', key: { id: 'LIVE_TIMESTAMP' } } },
+        messageTimestamp: live.getTime() / 1000 + 1,
+      }),
+      { source: 'live', publishEvent: false }
+    );
+
+    const conversationUpserts = calls.filter(c => /INSERT INTO conversations\s/i.test(c.sql));
+    assert.deepEqual(conversationUpserts.map(c => c.params[6]), [live, history, null, null]);
+  } finally {
+    restore();
+  }
+});
+
 test('our own media send (append upsert) is stored like live media; history and old appends are not', async () => {
   const { calls, restore } = stubPool(route);
   try {
