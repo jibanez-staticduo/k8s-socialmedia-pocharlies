@@ -12,6 +12,18 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function reelTestApi(): InstagramAPI {
+  const api = new InstagramAPI({
+    accessToken: 'expired-instagram-login-token',
+    businessAccountId: 'legacy-scoped-id',
+    fbAccessToken: 'system-user-token',
+    mediaProcessingPollIntervalMs: 0,
+    mediaProcessingTimeoutMs: 1_000,
+  });
+  api.setFacebookPrimary('17841444094675941');
+  return api;
+}
+
 test('discovers the only Instagram Business account assigned to a system user', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {
@@ -46,6 +58,7 @@ test('uses Facebook Graph and the durable system-user token for publishing', asy
   globalThis.fetch = async (input) => {
     const url = new URL(String(input));
     requests.push(url);
+    if (url.pathname.endsWith('/container-1')) return jsonResponse({ id: 'container-1', status_code: 'FINISHED' });
     return jsonResponse({ id: requests.length === 1 ? 'container-1' : 'media-1' });
   };
   try {
@@ -66,8 +79,8 @@ test('uses Facebook Graph and the durable system-user token for publishing', asy
     assert.equal(requests[0].pathname, '/v22.0/17841444094675941/media');
     assert.equal(requests[0].searchParams.get('access_token'), 'system-user-token');
     assert.equal(requests[0].searchParams.get('image_url'), 'https://cdn.example.test/post.jpg');
-    assert.equal(requests[1].pathname, '/v22.0/17841444094675941/media_publish');
-    assert.equal(requests[1].searchParams.get('creation_id'), 'container-1');
+    assert.equal(requests[2].pathname, '/v22.0/17841444094675941/media_publish');
+    assert.equal(requests[2].searchParams.get('creation_id'), 'container-1');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -92,16 +105,11 @@ test('waits for Meta to finish processing a reel before publishing it', async ()
     return jsonResponse({ error: 'unexpected request' }, 500);
   };
   try {
-    const api = new InstagramAPI({
-      accessToken: 'expired-instagram-login-token',
-      businessAccountId: 'legacy-scoped-id',
-      fbAccessToken: 'system-user-token',
-      mediaProcessingPollIntervalMs: 0,
-      mediaProcessingTimeoutMs: 1_000,
+    const api = reelTestApi();
+    const published = await api.publishReel({
+      videoUrl: 'https://cdn.example.test/reel.mp4',
+      caption: 'caption',
     });
-    api.setFacebookPrimary('17841444094675941');
-
-    const published = await api.publishReel('https://cdn.example.test/reel.mp4', 'caption');
 
     assert.deepEqual(published, {
       container_id: 'container-reel-1',
@@ -116,6 +124,89 @@ test('waits for Meta to finish processing a reel before publishing it', async ()
         '/v22.0/17841444094675941/media_publish',
       ]
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('waits for every carousel container to finish before publishing', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: URL[] = [];
+  let childCount = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    requests.push(url);
+    if (url.pathname.endsWith('/media')) {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+      if (body.media_type === 'CAROUSEL') return jsonResponse({ id: 'container-carousel-1' });
+      childCount += 1;
+      return jsonResponse({ id: `container-child-${childCount}` });
+    }
+    const child = url.pathname.match(/\/(container-child-\d)$/);
+    if (child) return jsonResponse({ id: child[1], status_code: 'FINISHED' });
+    if (url.pathname.endsWith('/container-carousel-1')) {
+      return jsonResponse({ id: 'container-carousel-1', status_code: 'FINISHED' });
+    }
+    if (url.pathname.endsWith('/media_publish')) return jsonResponse({ id: 'media-carousel-1' });
+    return jsonResponse({ error: 'unexpected request' }, 500);
+  };
+  try {
+    const api = reelTestApi();
+    const published = await api.publishCarousel([
+      'https://cdn.example.test/a.jpg',
+      'https://cdn.example.test/b.jpg',
+    ]);
+
+    assert.equal(published.media_id, 'media-carousel-1');
+    assert.deepEqual(
+      requests.map((request) => request.pathname),
+      [
+        '/v22.0/17841444094675941/media',
+        '/v22.0/container-child-1',
+        '/v22.0/17841444094675941/media',
+        '/v22.0/container-child-2',
+        '/v22.0/17841444094675941/media',
+        '/v22.0/container-carousel-1',
+        '/v22.0/17841444094675941/media_publish',
+      ]
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('sends cover_url, thumb_offset and collaborators on the reel container', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (typeof init?.body === 'string') bodies.push(JSON.parse(init.body));
+    if (url.pathname.endsWith('/media')) return jsonResponse({ id: 'container-reel-2' });
+    if (url.pathname.endsWith('/container-reel-2')) {
+      return jsonResponse({ id: 'container-reel-2', status_code: 'FINISHED' });
+    }
+    if (url.pathname.endsWith('/media_publish')) return jsonResponse({ id: 'media-reel-2' });
+    return jsonResponse({ error: 'unexpected request' }, 500);
+  };
+  try {
+    const api = reelTestApi();
+    await api.publishReel({
+      videoUrl: 'https://cdn.example.test/reel.mp4',
+      caption: 'caption',
+      coverUrl: 'https://cdn.example.test/portada.jpg',
+      thumbOffsetMs: 1500,
+      collaborators: ['skirmshopusa', 'skirmshopuk'],
+    });
+
+    assert.deepEqual(bodies[0], {
+      media_type: 'REELS',
+      video_url: 'https://cdn.example.test/reel.mp4',
+      share_to_feed: 'true',
+      caption: 'caption',
+      cover_url: 'https://cdn.example.test/portada.jpg',
+      thumb_offset: '1500',
+      collaborators: ['skirmshopusa', 'skirmshopuk'],
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -169,6 +260,74 @@ test('never returns Graph API paging URLs, which carry access_token in plaintext
       assert.equal(JSON.stringify(result).includes('access_token'), false);
       assert.equal('paging' in (result as object), false);
     }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('checks media ownership and updates the caption using Facebook Login', async () => {
+  const originalFetch = globalThis.fetch;
+  const seen: Array<{ url: URL; init?: RequestInit }> = [];
+  globalThis.fetch = async (input, init) => {
+    seen.push({ url: new URL(String(input)), init });
+    if (init?.method === 'GET') return jsonResponse({ owner: { id: 'ig-user' } });
+    return jsonResponse({ success: true });
+  };
+  try {
+    const api = new InstagramAPI({
+      accessToken: 'instagram-login-token',
+      businessAccountId: 'legacy-scoped-id',
+      fbAccessToken: 'system-user-token',
+      instagramUserId: 'ig-user',
+      primaryApi: 'instagram-login',
+    });
+    assert.deepEqual(await api.updateMediaCaption('17900000000000001', ''), {
+      success: true,
+    });
+    assert.deepEqual(seen.map(request => request.init?.method), ['GET', 'POST']);
+    for (const { url } of seen) {
+      assert.equal(url.origin, 'https://graph.facebook.com');
+      assert.equal(url.pathname, '/v22.0/17900000000000001');
+      assert.equal(url.searchParams.get('access_token'), 'system-user-token');
+    }
+    assert.equal(seen[0].url.searchParams.get('fields'), 'owner');
+    assert.deepEqual(JSON.parse(String(seen[1].init?.body)), {
+      caption: '',
+      comment_enabled: 'true',
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('never edits media owned by a different account or with no verified owner', async () => {
+  const originalFetch = globalThis.fetch;
+  const ownershipResponses = [{ owner: { id: 'other-ig-user' } }, {}];
+  globalThis.fetch = async (_input, init) => {
+    assert.equal(init?.method, 'GET');
+    return jsonResponse(ownershipResponses.shift());
+  };
+  try {
+    for (const mediaId of ['17900000000000001', '17900000000000002']) {
+      await assert.rejects(reelTestApi().updateMediaCaption(mediaId, 'edit'), /does not belong/);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('does not publish a failed or already published container', async () => {
+  const originalFetch = globalThis.fetch;
+  const statuses = ['ERROR', 'PUBLISHED'];
+  globalThis.fetch = async (input, init) => {
+    assert.equal(new URL(String(input)).pathname, '/v22.0/container-1');
+    assert.equal(init?.method, 'GET');
+    return jsonResponse({ id: 'container-1', status_code: statuses.shift() });
+  };
+  try {
+    const api = reelTestApi();
+    await assert.rejects(api.publishMedia('container-1'), /failed processing/);
+    await assert.rejects(api.publishMedia('container-1'), /already published/);
   } finally {
     globalThis.fetch = originalFetch;
   }

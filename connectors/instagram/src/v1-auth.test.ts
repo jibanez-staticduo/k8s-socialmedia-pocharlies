@@ -123,6 +123,32 @@ test('C1: ruta de escritura — sin firma 401 y no llega al cliente de Instagram
   assert.deepEqual(app.reached, ['sendMessage']);
 });
 
+test('signed reel and caption routes reach the selected Instagram client', async t => {
+  const app = await boot({ CONNECTOR_SHARED_SECRET: SECRET });
+  t.after(() => app.close());
+
+  const post = (path: string, body: unknown) =>
+    fetch(`${app.base}/api/v1/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signed(body) },
+      body: JSON.stringify(body),
+    });
+  const caption = { caption: '' };
+  assert.equal((await post('acct/media/me/caption', caption)).status, 400);
+  assert.equal((await post('acct/media/17900000000000001/caption', {})).status, 400);
+  assert.deepEqual(app.reached, []);
+
+  assert.equal((await post('acct/media/17900000000000001/caption', caption)).status, 200);
+  assert.equal((await post('acct/publish/reel', {
+    video_url: 'https://example.test/reel.mp4',
+    cover_url: 'https://example.test/cover.jpg',
+    thumb_offset: 0,
+    collaborators: ['shop'],
+    share_to_feed: false,
+  })).status, 200);
+  assert.deepEqual(app.reached, ['updateMediaCaption', 'publishReel']);
+});
+
 test('C1: /health, GET /webhook y /oauth/instagram/callback siguen sin la puerta', async t => {
   const app = await boot({ CONNECTOR_SHARED_SECRET: SECRET });
   t.after(() => app.close());

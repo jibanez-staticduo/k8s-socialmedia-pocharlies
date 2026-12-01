@@ -1208,6 +1208,15 @@ export const SOCIAL_TOOL_REGISTRY: readonly SocialToolDefinition[] = [
           minItems: 2,
         },
         shareToFeed: { type: 'boolean' },
+        // Reel-only container options (Graph API: cover_url REELS only,
+        // thumb_offset videos/reels, collaborators up to 3 usernames).
+        coverUrl: { type: 'string', format: 'uri' },
+        thumbOffset: { type: 'integer', minimum: 0 },
+        collaborators: {
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+          maxItems: 3,
+        },
       },
       ['channel', 'accountId', 'kind'],
       {
@@ -1233,6 +1242,26 @@ export const SOCIAL_TOOL_REGISTRY: readonly SocialToolDefinition[] = [
         ],
       }
     ),
+  }),
+  tool({
+    name: 'social_update_content',
+    title: 'Update Instagram caption',
+    description:
+      'Replace the caption of a published Instagram photo, video or reel by media ID. ' +
+      'Requires Facebook Login for the selected Instagram account and enables comments on the media.',
+    effect: 'externalWrite',
+    authScope: 'social.write',
+    capability: 'content.update',
+    handler: 'updateContent',
+    inputSchema: objectSchema(
+      {
+        ...writeProperties,
+        target: { type: 'string', pattern: '^[0-9]+$' },
+        caption: { type: 'string', maxLength: 2200 },
+      },
+      ['channel', 'accountId', 'target', 'caption']
+    ),
+    idempotent: true,
   }),
   tool({
     name: 'social_manage_comment',

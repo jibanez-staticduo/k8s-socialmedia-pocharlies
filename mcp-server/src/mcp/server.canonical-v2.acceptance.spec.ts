@@ -1,3 +1,4 @@
+import { generateHMACSignature } from '@mcp-socialmedia/shared';
 import { useTestAccounts } from '../domain/test-accounts';
 import { MCPServer } from './server';
 import { SOCIAL_TOOL_REGISTRY } from './tool-registry';
@@ -221,9 +222,25 @@ describe('Socialmedia canonical v2 acceptance gaps', () => {
         { channel: 'instagram', accountId: 'skirmshop', kind: 'reel' },
       ],
       [
+        'reel publish rejects more than three collaborators',
+        'social_publish_content',
+        {
+          channel: 'instagram',
+          accountId: 'skirmshop',
+          kind: 'reel',
+          videoUrl: 'https://example.test/reel.mp4',
+          collaborators: ['a', 'b', 'c', 'd'],
+        },
+      ],
+      [
         'story publish requires imageUrl or videoUrl',
         'social_publish_content',
         { channel: 'instagram', accountId: 'skirmshop', kind: 'story' },
+      ],
+      [
+        'caption update requires caption',
+        'social_update_content',
+        { channel: 'instagram', accountId: 'skirmshop', target: '17900000000000001' },
       ],
       [
         'comment creation requires a message',
@@ -325,6 +342,19 @@ describe('Socialmedia canonical v2 acceptance gaps', () => {
         {
           channel: 'instagram',
           accountId: 'skirmshop',
+        },
+      ],
+      [
+        'reel publish accepts cover, thumb offset and collaborators',
+        'social_publish_content',
+        {
+          channel: 'instagram',
+          accountId: 'skirmshop',
+          kind: 'reel',
+          videoUrl: 'https://example.test/reel.mp4',
+          coverUrl: 'https://example.test/portada.jpg',
+          thumbOffset: 1500,
+          collaborators: ['skirmshopusa', 'skirmshopuk'],
         },
       ],
     ])('%s', (_label, toolName, args) => {
@@ -1279,6 +1309,90 @@ describe('Socialmedia canonical v2 acceptance gaps', () => {
   });
 
   describe('provider boundary and idempotency durability', () => {
+    test('signs reel options and caption updates for the selected Instagram account', async () => {
+      const server = createServer();
+      useTestAccounts({
+        instagram: { skirmshop: 'http://ig-professional' },
+        secretEnv: 'TEST_IG_CONTENT_SECRET',
+      });
+      const environment = {
+        ENABLE_SENDING: 'true',
+        EMERGENCY_DISABLE_SENDING: 'false',
+        TEST_IG_CONTENT_SECRET: 'ig-content-test-secret',
+      };
+      const previous = Object.entries(environment).map(([name, value]) => {
+        const old = process.env[name];
+        process.env[name] = value;
+        return [name, old] as const;
+      });
+      const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(
+        async () => new Response(JSON.stringify({ success: true })),
+      );
+      const account = { channel: 'instagram', accountId: 'skirmshop' };
+      const caption = {
+        ...account,
+        target: '17900000000000001',
+        caption: '  Nueva descripción  ',
+      };
+      try {
+        const reel = await server.executeCanonicalTool(definition('social_publish_content'), {
+          ...account,
+          kind: 'reel',
+          videoUrl: 'https://example.test/reel.mp4',
+          coverUrl: 'https://example.test/cover.jpg',
+          thumbOffset: 0,
+          collaborators: ['shop'],
+          shareToFeed: false,
+        });
+        expect(reel.structuredContent).toMatchObject({ ok: true, status: 'accepted' });
+
+        const update = definition('social_update_content');
+        const edited = await server.executeCanonicalTool(update, caption);
+        expect(edited.structuredContent).toMatchObject({ ok: true, status: 'accepted' });
+
+        const foreign = await server.executeCanonicalTool(update, {
+          ...caption,
+          accountId: 'unconfigured',
+        });
+        expectStructuredError(foreign, 'unsupported_capability');
+        process.env.EMERGENCY_DISABLE_SENDING = 'true';
+        expectStructuredError(
+          await server.executeCanonicalTool(update, caption),
+          'unsupported_capability',
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const expected = [
+          ['http://ig-professional/api/v1/skirmshop/publish/reel', {
+            video_url: 'https://example.test/reel.mp4',
+            cover_url: 'https://example.test/cover.jpg',
+            thumb_offset: 0,
+            collaborators: ['shop'],
+            share_to_feed: false,
+          }],
+          ['http://ig-professional/api/v1/skirmshop/media/17900000000000001/caption', {
+            caption: caption.caption,
+          }],
+        ] as const;
+        for (const [index, [path, body]] of expected.entries()) {
+          const [url, options] = fetchMock.mock.calls[index];
+          const headers = new Headers(options?.headers);
+          expect(url).toBe(path);
+          expect(options?.method).toBe('POST');
+          const sent = JSON.parse(String(options?.body));
+          expect(sent).toEqual(body);
+          expect(headers.get('X-Connector-Signature')).toBe(generateHMACSignature(
+            sent, Number(headers.get('X-Connector-Timestamp')), environment.TEST_IG_CONTENT_SECRET,
+          ));
+        }
+      } finally {
+        fetchMock.mockRestore();
+        for (const [name, value] of previous) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    });
+
     test('sends a professional draft with a bare provider JID', async () => {
       const server = createServer();
       const draft = {

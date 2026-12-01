@@ -154,7 +154,7 @@ export class InstagramAPI {
     endpoint: string,
     params: Record<string, string> = {},
     method: 'GET' | 'POST' = 'GET',
-    body?: Record<string, string>
+    body?: Record<string, string | string[]>
   ): Promise<T> {
     const url = new URL(`${this.primaryBaseUrl()}${endpoint}`);
     url.searchParams.set('access_token', this.primaryAccessToken());
@@ -293,11 +293,28 @@ export class InstagramAPI {
   }
 
   async publishMedia(containerId: string) {
+    // Meta has not downloaded the media until the container is FINISHED; publishing earlier fails 9007.
+    await this.waitForMediaReady(containerId);
     return this.request<{ id: string }>(
       `/${this.primaryAccountId()}/media_publish`,
       { creation_id: containerId },
       'POST'
     );
+  }
+
+  /** The upstream caption edit uses Facebook Login and requires comment_enabled. */
+  async updateMediaCaption(mediaId: string, caption: string) {
+    const media = await this.fbRequest<{ owner?: { id: string } }>(`/${mediaId}`, {
+      fields: 'owner',
+    });
+    // A system-user token can have access to more than one Instagram account.
+    if (media.owner?.id !== this.fbUserId()) {
+      throw new Error('Instagram media does not belong to this account');
+    }
+    return this.fbRequest<{ success: boolean }>(`/${mediaId}`, {}, 'POST', {
+      caption,
+      comment_enabled: 'true',
+    });
   }
 
   async getMediaContainerStatus(containerId: string) {
@@ -315,7 +332,10 @@ export class InstagramAPI {
     while (true) {
       const status = await this.getMediaContainerStatus(containerId);
       const statusCode = status.status_code?.toUpperCase();
-      if (statusCode === 'FINISHED' || statusCode === 'PUBLISHED') return;
+      if (statusCode === 'FINISHED') return;
+      if (statusCode === 'PUBLISHED') {
+        throw new Error(`Instagram media container ${containerId} was already published`);
+      }
       if (statusCode === 'ERROR' || statusCode === 'EXPIRED') {
         throw new Error(
           `Instagram media container ${containerId} failed processing: ${status.status ?? statusCode}`
@@ -376,6 +396,7 @@ export class InstagramAPI {
         body
       );
       childIds.push(child.id);
+      await this.waitForMediaReady(child.id);
     }
     const carouselBody: Record<string, string> = {
       media_type: 'CAROUSEL',
@@ -392,20 +413,29 @@ export class InstagramAPI {
     return { container_id: carousel.id, media_id: published.id, child_container_ids: childIds };
   }
 
-  async publishReel(videoUrl: string, caption?: string, shareToFeed = true) {
-    const body: Record<string, string> = {
+  async publishReel(opts: {
+    videoUrl: string;
+    caption?: string;
+    shareToFeed?: boolean;
+    coverUrl?: string;
+    thumbOffsetMs?: number;
+    collaborators?: string[];
+  }) {
+    const body: Record<string, string | string[]> = {
       media_type: 'REELS',
-      video_url: videoUrl,
-      share_to_feed: String(shareToFeed),
+      video_url: opts.videoUrl,
+      share_to_feed: String(opts.shareToFeed ?? true),
     };
-    if (caption) body.caption = caption;
+    if (opts.caption) body.caption = opts.caption;
+    if (opts.coverUrl) body.cover_url = opts.coverUrl;
+    if (opts.thumbOffsetMs !== undefined) body.thumb_offset = String(opts.thumbOffsetMs);
+    if (opts.collaborators?.length) body.collaborators = opts.collaborators;
     const container = await this.request<{ id: string }>(
       `/${this.primaryAccountId()}/media`,
       {},
       'POST',
       body
     );
-    await this.waitForMediaReady(container.id);
     const published = await this.publishMedia(container.id);
     return { container_id: container.id, media_id: published.id };
   }

@@ -986,6 +986,8 @@ export class MCPServer {
         return this.canonicalManageChat(args);
       case 'publishContent':
         return this.canonicalPublishContent(args);
+      case 'updateContent':
+        return this.canonicalUpdateContent(args);
       case 'manageComment':
         return this.canonicalManageComment(args);
       case 'reactMessage':
@@ -3626,6 +3628,9 @@ export class MCPServer {
           videoUrl: this.string(args, 'videoUrl'),
           caption: args.caption,
           shareToFeed: args.shareToFeed,
+          coverUrl: args.coverUrl,
+          thumbOffset: args.thumbOffset,
+          collaborators: args.collaborators,
         });
       case 'story':
         if (!args.imageUrl && !args.videoUrl) {
@@ -3639,6 +3644,14 @@ export class MCPServer {
       default:
         throw this.canonicalError('invalid_request', `Unsupported content kind '${args.kind}'`);
     }
+  }
+
+  private async canonicalUpdateContent(args: Record<string, any>): Promise<any> {
+    return this.handleInstagramUpdateCaption({
+      account: this.instagramAccount(args),
+      mediaId: this.target(args),
+      caption: args.caption,
+    });
   }
 
   private async canonicalManageComment(args: Record<string, any>): Promise<any> {
@@ -6514,6 +6527,19 @@ export class MCPServer {
     return this.jsonResponse(data);
   }
 
+  private async handleInstagramUpdateCaption(args: {
+    account: string;
+    mediaId: string;
+    caption: string;
+  }) {
+    const data = await this.instagramCall(
+      'POST',
+      `/api/v1/${args.account}/media/${args.mediaId}/caption`,
+      { caption: args.caption }
+    );
+    return this.jsonResponse(data);
+  }
+
   private async handleInstagramMediaInsights(args: { account: string; mediaId: string }) {
     const data = await this.instagramCall(
       'GET',
@@ -6541,11 +6567,21 @@ export class MCPServer {
     videoUrl: string;
     caption?: string;
     shareToFeed?: boolean;
+    coverUrl?: string;
+    thumbOffset?: number;
+    collaborators?: string[];
   }) {
     const data = await this.instagramCall(
       'POST',
       `/api/v1/${args.account}/publish/reel`,
-      { video_url: args.videoUrl, caption: args.caption, share_to_feed: args.shareToFeed ?? true },
+      {
+        video_url: args.videoUrl,
+        caption: args.caption,
+        share_to_feed: args.shareToFeed ?? true,
+        cover_url: args.coverUrl,
+        thumb_offset: args.thumbOffset,
+        collaborators: args.collaborators,
+      },
       120000
     );
     return this.jsonResponse(data);
