@@ -36,6 +36,26 @@ function goodDialog(id: number, name: string) {
   };
 }
 
+test('Telegram group creation and member addition resolve numeric IDs as numbers', async () => {
+  const memberCalls: unknown[] = [];
+  const wrapper = Object.assign(Object.create(TelegramClientWrapper.prototype), {
+    connected: true,
+    client: {
+      async createGroup(params: { users: unknown[] }) {
+        memberCalls.push(params.users);
+        return { chat: { id: -10, title: 'Grupo', chatType: 'group' } };
+      },
+      async addChatMembers(chat: unknown, members: unknown[]) {
+        memberCalls.push([chat, members]);
+        return [];
+      },
+    },
+  }) as TelegramClientWrapper;
+  await wrapper.createManagedGroup({ title: 'Grupo', type: 'group', members: ['123', 'name'] });
+  await wrapper.addManagedChatMembers('-10', ['123', 456, 'name']);
+  assert.deepEqual(memberCalls, [[123, 'name'], [-10, [123, 456, 'name']]]);
+});
+
 test('getDialogs skips a dialog whose peer is missing from the local cache and returns the rest', async () => {
   async function* iterDialogs() {
     yield goodDialog(1, 'Ana');

@@ -266,8 +266,9 @@ export interface TelegramClientConfig {
  * mtcute resolves strings as usernames, so numeric IDs must be passed as `number`.
  * Negative supergroup IDs (e.g. `-1003749364241`) fit safely in JS Number.
  */
-function toMtcutePeer(chatId: string): string | number {
+function toMtcutePeer(chatId: string | number): string | number {
   if (chatId === 'me' || chatId === 'self') return chatId;
+  if (typeof chatId === 'number') return chatId;
   if (/^-?\d+$/.test(chatId)) return Number(chatId);
   return chatId;
 }
@@ -1078,7 +1079,8 @@ export class TelegramClientWrapper extends EventEmitter {
     members?: Array<string | number>;
   }): Promise<any> {
     if (!this.connected) throw new Error('Not connected');
-    const members = params.members || [];
+    // mtcute treats numeric strings as usernames.
+    const members = (params.members || []).map(toMtcutePeer);
     let chat: Chat;
     let missing: any[] = [];
 
@@ -1128,7 +1130,7 @@ export class TelegramClientWrapper extends EventEmitter {
     forwardCount: number = 0
   ): Promise<any> {
     if (!this.connected) throw new Error('Not connected');
-    const missing = await this.client.addChatMembers(toMtcutePeer(chatId), members, {
+    const missing = await this.client.addChatMembers(toMtcutePeer(chatId), members.map(toMtcutePeer), {
       forwardCount,
     });
     return { chatId, membersRequested: members.length, missing };
