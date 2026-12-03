@@ -28,13 +28,14 @@ function fixture() {
 }
 const allowed = {canSend: true, reason: 'allowed'};
 const denied = {canSend: false, reason: 'admins_only'};
+const unavailable = {canSend: false, reason: 'metadata_unavailable'};
 
 test('permission bursts and repeated UI events share a bounded cache; writes revalidate', async () => {
   const h = fixture();
   const burst = Array.from({length: 50}, () => h.refreshSendPermission());
   assert.equal(h.requests.length, 1);
   h.requests[0].resolve(allowed);
-  assert.ok((await Promise.all(burst)).every(Boolean));
+  assert.ok((await Promise.all(burst)).every(result => result.canSend === true));
   h.advance(15000);
   await Promise.all(Array.from({length: 20}, () => h.refreshSendPermission()));
   assert.equal(h.requests.length, 1, 'polling, focus and live updates reuse recent UI data');
@@ -47,7 +48,7 @@ test('permission bursts and repeated UI events share a bounded cache; writes rev
   const expired = h.refreshSendPermission();
   assert.equal(h.requests.length, 3);
   h.requests[2].resolve(allowed);
-  assert.equal(await expired, true);
+  assert.equal(await expired, allowed);
 });
 
 test('late permission results cannot change another chat or account', async () => {
@@ -58,7 +59,7 @@ test('late permission results cannot change another chat or account', async () =
   assert.equal(h.requests.length, 2);
   assert.match(h.requests[1].url, /account=beta/);
   h.requests[1].resolve(denied);
-  assert.equal(await active, false);
+  assert.equal(await active, denied);
   const controls = h.controls();
   h.requests[0].resolve(allowed);
   await old;
@@ -76,26 +77,26 @@ test('group mutations invalidate inflight results and the next lookup remains fa
   const replacement = h.refreshSendPermission();
   assert.equal(h.requests.length, 2);
   h.requests[0].resolve(allowed);
-  assert.equal(await old, false);
+  assert.equal(await old, null);
   assert.equal(h.permission(), null);
   h.requests[1].resolve(denied);
-  assert.equal(await replacement, false);
+  assert.equal(await replacement, denied);
   assert.equal(h.canSendToChat(), false);
 });
 
 test('metadata failures back off briefly without enabling sending', async () => {
   const h = fixture();
   const pending = h.refreshSendPermission();
-  h.requests[0].resolve({canSend: false, reason: 'metadata_unavailable'});
-  assert.equal(await pending, false);
+  h.requests[0].resolve(unavailable);
+  assert.equal(await pending, unavailable);
   h.advance(14999);
-  assert.equal(await h.refreshSendPermission(), false);
+  assert.equal(await h.refreshSendPermission(), unavailable);
   assert.equal(h.requests.length, 1);
   h.advance(1);
   const retry = h.refreshSendPermission();
   assert.equal(h.requests.length, 2);
   h.requests[1].resolve(allowed);
-  assert.equal(await retry, true);
+  assert.equal(await retry, allowed);
 });
 
 test('expired permissions do not grant UI sends and fresh results supersede settled values', async () => {
@@ -110,7 +111,7 @@ test('expired permissions do not grant UI sends and fresh results supersede sett
   const ui = h.refreshSendPermission();
   assert.equal(h.requests.length, 2);
   h.requests[1].resolve(denied);
-  assert.deepEqual(await Promise.all([fresh, ui]), [false, false]);
+  assert.deepEqual(await Promise.all([fresh, ui]), [denied, denied]);
   assert.equal(h.permission().reason, 'admins_only');
 });
 

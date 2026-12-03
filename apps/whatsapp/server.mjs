@@ -2685,8 +2685,17 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         const phone = required(body.phone || body.phoneE164, 'phone', 32);
         if (!/^\+?[0-9][0-9 .()-]{6,20}$/.test(phone)) throw fail(400, 'Invalid phone');
         const result = await featureConnector(a, '/chats/start', { method: 'POST', body: { phone }, requireSending: true });
-        if (!result?.chat?.id) throw featureError(502, 'INVALID_UPSTREAM_RESPONSE', 'WhatsApp provider did not return a chat');
-        return json(200, { account: a.accountId, chat: result.chat, confirmed: true });
+        const chat = result.chat;
+        const providerId = Object.hasOwn(chat ?? {}, 'conversationId') ? chat.conversationId : chat?.id;
+        const id = cleanProviderValue(providerId, 1024);
+        const conversation = id && chat.persisted !== false ? await conversationFor(a, id).catch(error => {
+          if (error.status !== 404) throw error;
+          return null;
+        }) : null;
+        if (!conversation || conversation.is_group) {
+          throw featureError(502, 'INVALID_UPSTREAM_RESPONSE', 'No se pudo abrir la conversación en esta cuenta de WhatsApp.');
+        }
+        return json(200, { account: a.accountId, chat: { ...chat, id: conversation.id, name: conversation.name || chat.name }, confirmed: true });
       }
       if (req.method === 'POST' && (path === '/api/contacts' || path === '/api/contact')) {
         const body = await bodyJSON(req); const a = accountParam(body.account);

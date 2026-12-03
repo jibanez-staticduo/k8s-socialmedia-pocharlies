@@ -63,6 +63,11 @@ async function fixture(t) {
     ownJid: DIRECT,
     isConnected: () => true,
     isIngestEnabled: () => true,
+    startChat: async phone => {
+      sdk.push({ method: 'startChat', phone: phone.phoneE164 });
+      return { conversationId: BLOCKED_LID, chatId: BLOCKED_LID, phone: phone.phoneE164,
+        lid: BLOCKED_LID, name: 'Stored Chat', created: true, existing: false, persisted: true };
+    },
     getCachedState: () => 'CONNECTED',
     getOwnProfile: async () => ownProfile(),
     updateOwnProfile: async input => {
@@ -196,6 +201,13 @@ async function fixture(t) {
 
 test('real app and production WhatsApp router preserve account contracts', async t => {
   const f = await fixture(t);
+  await t.test('new chat opens the stored conversation through the signed connector route', async () => {
+    const start = await f.json(await f.request('/api/chats/new', { account: 'personal', phone: '+34600000001' }));
+    assert.equal(start.chat.id, BLOCKED_LID);
+    assert.equal(start.confirmed, true);
+    assert.deepEqual(f.calls.filter(call => call.path === '/api/v1/chats/start').map(call => call.body), [{ phone: '+34600000001' }]);
+    assert.deepEqual(f.sdk, [{ method: 'startChat', phone: '+34600000001' }]);
+  });
   await t.test('signed UUID send survives a lost acknowledgment and manual retry without a second send', async () => {
     const token = randomUUID();
     const payload = { account: 'personal', chat: DIRECT, text: 'Contract message', sendToken: token };

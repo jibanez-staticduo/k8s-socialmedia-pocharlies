@@ -815,18 +815,53 @@ test('starred pages return real scoped messages with stable UUIDs', async t => {
   assert.deepEqual((await (await request('/api/favorites/starred?account=secondary')).json()).items, []);
 });
 
-test('new chat uses provider start without creating a contact or sending a message', async t => {
+test('new chat opens the persisted conversation returned by the connector without sending a message', async t => {
   const upstream = [];
-  const { request } = await fixture(t, { fetchImpl: async (url, options) => {
+  let created = true;
+  const { request, database } = await fixture(t, { fetchImpl: async (url, options) => {
     upstream.push({ url, body: JSON.parse(options.body) });
-    return Response.json({ ok: true, chat: { id: 'personal:123@s.whatsapp.net', name: '+123456789', phone: '+123456789' } });
+    return Response.json({ started: true, chat: {
+      conversationId: 'secondary:12345678901@lid', chatId: '12345678901@lid', lid: '12345678901@lid',
+      name: 'Contacto guardado', phone: '+123456789', created, existing: !created, persisted: true,
+    } });
   } });
-  const response = await request('/api/chats/new', { account: 'personal', phone: '+123456789' });
+  const id = 'secondary:12345678901@lid';
+  database.conversations[id] = { id, account: 'secondary', name: 'Contacto guardado', wa_chat_id: 'secondary:123456789@s.whatsapp.net', is_group: false, archived: false };
+  database.messages[id] = [];
+  const response = await request('/api/chats/new', { account: 'secondary', phone: '+123456789' });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).chat.id, 'personal:123@s.whatsapp.net');
-  assert.equal(upstream.length, 1);
-  assert.match(upstream[0].url, /\/api\/v1\/chats\/start$/);
-  assert.deepEqual(upstream[0].body, { phone: '+123456789' });
+  const opened = await response.json();
+  assert.equal(opened.chat.id, id);
+  assert.equal(opened.chat.name, 'Contacto guardado');
+  assert.equal(opened.confirmed, true);
+  const messages = await request(`/api/messages?${new URLSearchParams({ account: 'secondary', chat: opened.chat.id })}`);
+  assert.equal(messages.status, 200);
+  assert.deepEqual((await messages.json()).messages, []);
+  created = false;
+  const reopened = await request('/api/chats/start', { account: 'secondary', phone: '+123456789' });
+  assert.equal(reopened.status, 200);
+  assert.equal((await reopened.json()).chat.id, id);
+  assert.deepEqual(upstream, Array.from({length: 2}, () =>
+    ({ url: 'http://secondary-connector/api/v1/chats/start', body: { phone: '+123456789' } })));
+});
+
+test('new chat accepts a stored legacy ID and rejects missing or out-of-account conversations', async t => {
+  let upstream;
+  const { request } = await fixture(t, { fetchImpl: async () => Response.json(upstream) });
+  const open = () => request('/api/chats/start', { account: 'personal', phone: '+123456789' });
+  upstream = { ok: true, chat: { id: 'personal-chat', name: 'Personal', phone: '+123456789' } };
+  assert.equal((await (await open()).json()).chat.id, 'personal-chat');
+  for (const chat of [
+    { conversationId: null, chatId: '123456789@c.us', persisted: false },
+    { conversationId: null, id: 'personal-chat' },
+    { conversationId: 'secondary-chat', persisted: true },
+    { id: 'missing-chat' },
+  ]) {
+    upstream = { started: true, chat };
+    const response = await open();
+    assert.equal(response.status, 502);
+    assert.equal((await response.json()).code, 'INVALID_UPSTREAM_RESPONSE');
+  }
 });
 
 test('composed reply resolves its provider ID only within the selected account and chat', async t => {
