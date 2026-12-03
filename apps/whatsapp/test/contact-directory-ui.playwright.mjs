@@ -17,7 +17,7 @@ const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 const PERSONAL = Array.from({ length: 61 }, (unused, index) => ({
   key: `346000${String(index).padStart(5, '0')}`,
-  label: index === 3 ? 'María Pilar' : `Contacto ${index}`,
+  label: index === 3 ? 'María Pilar' : index === 4 ? '👩‍💻 Contacto 4' : `Contacto ${index}`,
   sublabel: `+346000${String(index).padStart(5, '0')}`,
   kind: index < 40 ? 'chat' : 'contact',
   chatId: index < 40 ? `personal:${34600000000 + index}@s.whatsapp.net` : null,
@@ -89,6 +89,10 @@ import { installContactDirectoryUI } from '/contact-directory-ui.mjs';
 const calls = { open: [], start: [], action: [], errors: [] };
 window.__calls = calls;
 window.addEventListener('error', event => calls.errors.push(event.message));
+const realNow = Date.now;
+let clockOffset = 0;
+Date.now = () => realNow() + clockOffset;
+window.__expireDirectoryCache = () => { clockOffset += 60_001; };
 let account = 'personal';
 let epoch = 0;
 window.__switch = id => { account = id; epoch += 1; };
@@ -134,7 +138,7 @@ page1.on('request', request => {
     offApi.push(`${request.method()} ${url.pathname}`);
   }
 });
-await page1.route('**/avatar**', async route => route.fulfill({
+await page1.route(url => url.pathname.startsWith('/api/') && url.pathname.endsWith('/avatar'), async route => route.fulfill({
   status: 200,
   contentType: 'image/png',
   body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64'),
@@ -170,6 +174,8 @@ async function open() {
     await page1.locator('.contact-directory-close').click();
     await page1.waitForFunction(() => !document.querySelector('.contact-directory-panel'));
   }
+  // Each scenario starts with a fresh opening page, even within the cache TTL.
+  await page1.evaluate(() => window.__expireDirectoryCache());
   const before = state.requests.length;
   await page1.locator('#opener').click();
   assert.ok(await untilRequests(before + 1), 'the drawer never asked for its first page');
@@ -305,16 +311,17 @@ await check('a late answer for the previous account never lands', async () => {
   const keys = await entries.evaluateAll(items => items.map(item => item.dataset.key));
   assert.ok(keys.includes('34611000001'), `secondary row missing: ${keys.join(',')}`);
   assert.ok(!keys.some(key => key.startsWith('3460000')), `stale personal rows: ${keys.join(',')}`);
-  assert.match(await page1.locator('.contact-directory-status').textContent(), /2 identidades/);
+  assert.match(await page1.locator('.contact-directory-status').textContent(), /2 contactos sincronizados/);
 });
 
-await check('avatars of another account are not rendered', async () => {
+await check('an avatar scoped to another account falls back to the full initial', async () => {
   await page1.evaluate(() => window.__switch('personal'));
   await open();
   const sources = await page1.locator('.contact-directory-entry img').evaluateAll(items => items.map(item => item.getAttribute('src')));
   assert.deepEqual(sources, ['/api/chats/personal:34600000003@s.whatsapp.net/avatar?account=personal'],
     `only the same-account avatar may render: ${sources.join(', ')}`);
-  assert.ok(!sources.some(src => src.includes('account=secondary')), 'a secondary avatar leaked into personal');
+  const fallback = page1.locator('.contact-directory-entry[data-key="34600000004"]');
+  assert.equal(await fallback.locator('.contact-directory-initial').textContent(), '👩‍💻');
 });
 
 await check('Tab stays inside the drawer', async () => {
