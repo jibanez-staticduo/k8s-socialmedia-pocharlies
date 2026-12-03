@@ -29,6 +29,8 @@ try {
     let unavailable = false;
     let sends = 0;
     let failSend = false;
+    let permissionSendFailure = false;
+    let permissionRequests = 0;
     let delayPermission = null;
     const aiTurns = [];
     const revalidatePermission = () => page.evaluate(() => {
@@ -37,8 +39,13 @@ try {
     });
     await page.addInitScript(() => {
       const realNow = Date.now;
+      const realSetInterval = window.setInterval;
       window.permissionClockOffset = 0;
       Date.now = () => realNow() + window.permissionClockOffset;
+      window.setInterval = (callback, delay, ...args) => {
+        if (delay === 15000 && !window.runPermissionPoll) window.runPermissionPoll = callback;
+        return realSetInterval(callback, delay, ...args);
+      };
     });
     await page.route('**/api/**', async route => {
       const request = route.request();
@@ -50,13 +57,15 @@ try {
       if (url.pathname === '/api/models') return json({models:[]});
       if (url.pathname === '/api/ai/sessions') return json({sessions:[]});
       if (url.pathname === '/api/chat-send-permission') {
+        permissionRequests++;
         if (delayPermission) { const wait = delayPermission; delayPermission = null; await wait; }
-        if (unavailable) return route.fulfill({status:503,json:{error:'unavailable'}});
+        if (unavailable) return route.fulfill({status:502,json:{error:'unavailable'}});
         return json({canSend:allowed,isGroup:true,announcement:true,isAdmin:allowed,reason:allowed?'allowed':'admins_only'});
       }
       if (url.pathname === '/api/messages/poll/vote') return json({ok:true});
       if (url.pathname === '/api/send') {
         sends++;
+        if (permissionSendFailure) return route.fulfill({status:503,json:{error:'unavailable',code:'group_send_permission_unavailable'}});
         return failSend ? route.fulfill({status:502,json:{error:'No confirmado'}}) : json({messageId:`sent-${sends}`});
       }
       if (url.pathname === '/api/ai/chat') { aiTurns.push(request.postDataJSON()); return json({text:'Consulta privada disponible'}); }
@@ -92,12 +101,58 @@ try {
     await page.locator('#message').press('Enter');
     await page.waitForFunction(() => document.querySelector('[data-send-state="confirmed"]'));
     assert.equal(sends,1);
+    // Both submit paths keep the draft on temporary permission failures and
+    // require another explicit submit after the next successful poll.
+    for (const method of ['Enter', 'button']) {
+      for (const failure of ['preflight', 'send']) {
+        const draft = `${method} ${failure}`;
+        const before = sends;
+        await page.locator('#message').fill(draft);
+        unavailable = failure === 'preflight';
+        permissionSendFailure = failure === 'send';
+        if (method === 'Enter') await page.locator('#message').press('Enter');
+        else await page.locator('#send').click();
+        await page.waitForFunction(value => document.querySelector('#message').value === value &&
+          !document.querySelector('#error').hidden, draft);
+        assert.equal(await page.locator('#message').isDisabled(),failure === 'preflight');
+        assert.equal(await page.locator('#message').inputValue(),draft,`${draft}: draft preserved`);
+        assert.equal(sends,before + (failure === 'send' ? 1 : 0),`${draft}: POST count`);
+        assert.equal(await page.locator('[data-send-state="failed"]').count(),0,`${draft}: no failed bubble`);
+        unavailable = false;
+        permissionSendFailure = false;
+        await page.evaluate(() => { window.permissionClockOffset += 30001; window.runPermissionPoll(); });
+        await page.waitForFunction(() => !document.querySelector('#message').disabled);
+        assert.equal(await page.locator('#message').inputValue(),draft,`${draft}: recovery preserves draft`);
+        assert.equal(sends,before + (failure === 'send' ? 1 : 0),`${draft}: no automatic resend`);
+        if (method === 'Enter') await page.locator('#message').press('Enter');
+        else await page.locator('#send').click();
+        const confirmed = before + (failure === 'send' ? 2 : 1);
+        await page.waitForFunction(text => [...document.querySelectorAll('[data-send-state="confirmed"]')]
+          .some(message => message.textContent.includes(text)), draft);
+        assert.equal(sends,confirmed,`${draft}: explicit retry`);
+      }
+    }
+    // Expiration alone does not disable rendered controls: submission refreshes
+    // permission and proceeds when the provider confirms it.
+    await page.locator('#message').fill('permiso caducado');
+    const beforeExpiry = sends;
+    const beforePermission = permissionRequests;
+    await page.evaluate(() => { window.permissionClockOffset += 30001; });
+    assert.equal(await page.locator('#send').isEnabled(),true);
+    await page.locator('#send').click();
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-send-state="confirmed"]')]
+      .some(message => message.textContent.includes('permiso caducado')));
+    assert.equal(sends,beforeExpiry + 1);
+    assert.ok(permissionRequests > beforePermission,'expired permission is checked again');
     // A role change after drafting is checked again at the send boundary.
     await page.locator('#message').fill('permiso revocado');
+    const beforeRevocation = sends;
     allowed = false;
     await page.locator('#message').press('Enter');
-    await page.waitForFunction(() => document.querySelector('#message').disabled);
-    assert.equal(sends,1);
+    await page.waitForFunction(() => document.querySelector('#message').disabled &&
+      document.querySelector('#message').value === 'permiso revocado');
+    assert.equal(sends,beforeRevocation);
+    assert.equal(await page.locator('#message').inputValue(),'permiso revocado');
     assert.equal(await page.locator('[data-send-state="failed"]').count(),0);
     // An existing failed outbox entry must disappear when permission is revoked.
     allowed = true;
@@ -113,7 +168,7 @@ try {
     allowed = true;
     await revalidatePermission();
     await page.waitForFunction(() => !document.querySelector('#message').disabled);
-    assert.equal(sends,2,'permission changes must not revive failed sends');
+    assert.equal(sends,beforeRevocation + 1,'permission changes must not revive failed sends');
     // Fail closed on provider failure; a private chat remains usable.
     unavailable = true;
     await revalidatePermission();

@@ -208,7 +208,10 @@ const getInflight = new Map();
 function api(path, data, onEvent, requestSignal) {
   if (data) return (async () => {
     if (['/api/send', '/api/upload', '/api/messages/reply', '/api/messages/compose'].includes(path)) await requireSendPermission(data.account, data.chat);
-    if (path === '/api/ai/chat' && data.allowSend !== false) data = {...data, allowSend: state.sending && await refreshSendPermission({account: data.account, chat: data.chat, version: state.version}, {fresh: true})};
+    if (path === '/api/ai/chat' && data.allowSend !== false) {
+      const permission = state.sending && await refreshSendPermission({account: data.account, chat: data.chat, version: state.version}, {fresh: true});
+      data = {...data, allowSend: permission?.canSend === true};
+    }
     const result = await apiOnce(path, data, onEvent, requestSignal);
     if (path === '/api/groups/action') {
       invalidateSendPermission(data.account, data.chat);
@@ -250,6 +253,7 @@ async function apiOnce(path, data, onEvent, requestSignal) {
   if (!response.ok) {
     const failure = new Error(typeof result.error === 'string' ? result.error : result.error?.message || result.message || `Error del servidor (${response.status}).`);
     failure.code = typeof result.code === 'string' ? result.code : typeof result.error?.code === 'string' ? result.error.code : '';
+    failure.failureClass = result.details?.failureClass;
     failure.status = response.status;
     failure.outcomeUncertain = result.outcomeUncertain === true;
     throw failure;
@@ -270,7 +274,11 @@ permissionNotice.setAttribute('role', 'status');
 permissionNotice.hidden = true;
 $('composer').before(permissionNotice);
 function isGroupChat(chat = state.chat) { return chat?.endsWith('@g.us') || (chat === state.chat && state.selectedChat?.isGroup === true); }
-function canSendToChat() { return state.sending && (!isGroupChat() || (sendPermission?.account === state.account && sendPermission?.chat === state.chat && sendPermission.expiresAt > Date.now() && sendPermission.canSend === true)); }
+function canSendToChat({recheckExpired = false} = {}) {
+  return state.sending && (!isGroupChat() || (sendPermission?.account === state.account &&
+    sendPermission?.chat === state.chat && sendPermission.canSend === true &&
+    (recheckExpired || sendPermission.expiresAt > Date.now())));
+}
 function permissionLabel(permission) {
   return permission?.reason === 'admins_only' ? 'Solo los administradores pueden enviar mensajes a este grupo.' : 'No se pudo verificar el permiso de envío a este grupo. Se volverá a comprobar automáticamente.';
 }
@@ -279,8 +287,8 @@ function invalidateSendPermission(account, chat) {
   if (account === state.account && chat === state.chat) { sendPermission = null; updateControls(); }
 }
 async function refreshSendPermission(ctx = context(), {fresh = false} = {}) {
-  if (!ctx.account || !ctx.chat) return false;
-  if (!isGroupChat(ctx.chat)) return true;
+  if (!ctx.account || !ctx.chat) return null;
+  if (!isGroupChat(ctx.chat)) return {canSend: true};
   const key = JSON.stringify([ctx.account, ctx.chat]);
   let entry = permissionEntries.get(key);
   // Live hints, focus and polling share one lookup; writes bypass settled UI cache.
@@ -310,21 +318,23 @@ async function refreshSendPermission(ctx = context(), {fresh = false} = {}) {
         const key = outgoingKey(ctx.account, ctx.chat);
         state.outgoing.set(key, outgoingFor(ctx.account, ctx.chat).filter(item => item.state === 'confirmed' || item.state === 'sending'));
         persistOutbox();
+        cancelRecording(); cameraController?.close(); cancelAttachment();
       }
-      cancelRecording(); cameraController?.close(); cancelAttachment();
       state.signature = ''; renderMessages();
     }
     updateControls(); updatePollControls(); assistant?.select(context());
   }
-  return valid && result.canSend === true;
+  return valid ? result : null;
 }
 async function requireSendPermission(account, chat) {
-  const ctx = {account, chat, version: state.version};
-  if (!state.sending || !(await refreshSendPermission(ctx, {fresh: true}))) {
-    const failure = new Error(permissionLabel(sendPermission));
-    failure.status = 403; failure.code = 'group_send_forbidden';
-    throw failure;
-  }
+  if (!state.sending) throw Object.assign(new Error('El envío está desactivado.'), {status: 403});
+  const permission = await refreshSendPermission({account, chat, version: state.version}, {fresh: true});
+  if (permission?.canSend === true) return;
+  const forbidden = permission?.reason === 'admins_only';
+  throw Object.assign(new Error(permissionLabel(permission)), {
+    status: forbidden ? 403 : 503,
+    code: forbidden ? 'group_send_forbidden' : 'group_send_permission_unavailable',
+  });
 }
 setInterval(() => { if (!document.hidden && state.chat) void refreshSendPermission(); }, 15000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshSendPermission(); });
@@ -1124,20 +1134,28 @@ async function sendOptimistic(item, path, payload) {
     result = await api(path, {account: item.account, chat: item.chat, ...body, sendToken: item.sendToken});
     if (!result.messageId) throw new Error('El servidor no confirmó el identificador del mensaje.');
   } catch (err) {
-    // QA 22-10: un 4xx de validación es determinista — no se envió nada. La burbuja
-    // optimista mentía («Entrega no confirmada») y el aviso de resultado incierto
-    // era falso. Fuera la burbuja y el texto vuelve al composer (sin adjuntos: esos
-    // conservan el flujo failed con «Adjunta de nuevo»).
-    if (err.code === 'group_send_forbidden' || (current(item.ctx) && sendPermission?.reason === 'admins_only')) { state.outgoing.set(outgoingKey(item.account, item.chat), outgoingFor(item.account, item.chat).filter(entry => entry !== item)); persistOutbox(); if (current(item.ctx)) { error(err.message); state.signature = ''; renderMessages(); } return false; }
-    if (err.status >= 400 && err.status < 500 && err.status !== 401 && err.outcomeUncertain !== true && !item.file && !item.fileName) {
-      state.outgoing.set(outgoingKey(item.account, item.chat), outgoingFor(item.account, item.chat).filter(entry => entry !== item));
+    // Los rechazos de validación y de permisos ocurren antes de enviar a WhatsApp.
+    const forbidden = err.code === 'group_send_forbidden' || err.failureClass === 'group_send_forbidden';
+    const unavailable = err.code === 'group_send_permission_unavailable' || err.failureClass === 'group_send_permission_unavailable';
+    const rejected = err.status >= 400 && err.status < 500 && err.status !== 401 && err.outcomeUncertain !== true;
+    const textOnly = !item.file && !item.fileName;
+    const message = unavailable ? 'No se envió el mensaje porque no se pudo comprobar el permiso del grupo.' : err.message;
+    if (forbidden || (textOnly && (unavailable || rejected))) {
+      const key = outgoingKey(item.account, item.chat);
+      const selected = state.account === item.account && state.chat === item.chat;
+      state.outgoing.set(key, outgoingFor(item.account, item.chat).filter(entry => entry !== item));
       persistOutbox();
-      if (current(item.ctx)) {
-        const composer = $('message');
-        composer.value = composer.value ? `${composer.value}\n${item.text}` : item.text;
-        resizeMessageInput(); saveDraft();
-        if (item.replyTo) featureUI?.restoreReply?.(item.replyTo);
-        error(err.message);
+      if (textOnly && item.text) {
+        const draft = state.drafts.get(key);
+        state.drafts.set(key, draft ? `${draft}\n${item.text}` : item.text);
+        if (selected) {
+          $('message').value = state.drafts.get(key) || '';
+          saveDraft();
+          if (item.replyTo && !featureUI?.getSendPayload?.()?.replyTo) featureUI?.restoreReply?.(item.replyTo);
+        }
+      }
+      if (selected) {
+        error(message);
         state.signature = '';
         renderMessages();
       }
@@ -1146,8 +1164,8 @@ async function sendOptimistic(item, path, payload) {
     item.state = 'failed';
     persistOutbox();
     if (current(item.ctx)) {
-      const uncertain = !err.status || err.status >= 500 || err.outcomeUncertain === true;
-      error(uncertain && !err.message.includes('Comprueba') ? `${err.message} Comprueba si llegó antes de volver a enviarlo.` : err.message);
+      const uncertain = !unavailable && (!err.status || err.status >= 500 || err.outcomeUncertain === true);
+      error(uncertain && !message.includes('Comprueba') ? `${message} Comprueba si llegó antes de volver a enviarlo.` : message);
       state.signature = '';
       renderMessages();
     }
@@ -1166,7 +1184,7 @@ async function sendOptimistic(item, path, payload) {
 $('composer').onsubmit = event => {
   event.preventDefault();
   const text = $('message').value.trim();
-  if ((!text && !pendingFiles.length) || !canSendToChat() || !state.chat) return;
+  if ((!text && !pendingFiles.length) || !state.chat || !canSendToChat({recheckExpired: true})) return;
   if (state.historyMode) { state.historyMode = false; resetMessageHistory(); void loadMessages(); }
   const featurePayload = featureUI?.getSendPayload?.() || {};
   const ctx = context();
