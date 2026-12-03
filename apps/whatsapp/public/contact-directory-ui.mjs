@@ -7,6 +7,8 @@
  * muestran tal cual salen del servidor.
  */
 
+import { firstGrapheme } from './text-initials.mjs';
+
 export const CONTACT_DIRECTORY_LIMIT = 60;
 const SEARCH_DEBOUNCE_MS = 250;
 const CONTEXT_POLL_MS = 250;
