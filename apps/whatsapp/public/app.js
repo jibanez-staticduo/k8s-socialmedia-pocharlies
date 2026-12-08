@@ -98,6 +98,7 @@ const historyNotice = node('div', 'notice');
 const recoveryStates = new Map();
 const recoveryTimers = new Map();
 const recoveryRequests = new Map();
+const mediaRecoveryStates = new Map();
 const recoveryNotice = node('div', 'notice');
 recoveryNotice.hidden = true;
 $('messages').before(recoveryNotice);
@@ -725,13 +726,47 @@ function updatePollControls() {
     }
   }
 }
+async function recoverMessageMedia(messageId) {
+  const ctx = context();
+  const key = JSON.stringify([ctx.account, ctx.chat, messageId]);
+  if (mediaRecoveryStates.get(key) === 'pending') return;
+  mediaRecoveryStates.set(key, 'pending');
+  renderMessages();
+  try {
+    const result = await api('/api/messages/media/recover', { account: ctx.account, chat: ctx.chat, messageId });
+    if (result.status === 'available' && current(ctx)) {
+      const page = await api(query('/api/messages/around', { chat: ctx.chat, messageId }));
+      if (current(ctx)) {
+        const updated = page.messages?.find(message => message.id === messageId);
+        if (updated?.attachments?.some(attachment => !attachment.previewOnly)) {
+          state.messages = state.messages.map(message => message.id === messageId ? updated : message);
+        }
+      }
+    } else if (result.status !== 'available') mediaRecoveryStates.set(key, result.status);
+  } catch {
+    mediaRecoveryStates.set(key, 'retryable');
+  } finally {
+    if (mediaRecoveryStates.get(key) === 'pending') mediaRecoveryStates.delete(key);
+    if (mediaRecoveryStates.size > 200) {
+      for (const [entry, status] of mediaRecoveryStates) {
+        if (status !== 'pending') mediaRecoveryStates.delete(entry);
+        if (mediaRecoveryStates.size <= 200) break;
+      }
+    }
+    if (current(ctx)) renderMessages();
+  }
+}
+
 function renderMessages() {
   if (!state.chat || !messageRenderer) return;
   const pane = $('messages');
   const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 100;
   const oldTop = pane.scrollTop;
   const first = !state.signature;
-  const remote = state.messages;
+  const remote = state.messages.map(message => {
+    const mediaRecovery = mediaRecoveryStates.get(JSON.stringify([state.account, state.chat, message.id]));
+    return mediaRecovery ? { ...message, mediaRecovery } : message;
+  });
   const pending = visibleOutgoingMessages(remote, outgoingFor(state.account, state.chat));
   // QA #113: el pendiente se pintaba sin adjunto (la proyección no llevaba attachments).
   // Ahora la tarjeta «Enviando…» del renderer muestra el nombre; el texto del pie no
@@ -751,6 +786,7 @@ function renderMessages() {
   if (!visible.length) pane.replaceChildren(node('div', 'welcome', 'No hay mensajes sincronizados en esta conversación.'));
   else messageRenderer.reconcileMessageList(pane, visible, {
     showSenderNames: state.selectedChat?.isGroup === true,
+    onRecoverMedia: recoverMessageMedia,
     onImageOpen: ({url, name, document: documentRef, opener}) => {
       const ctx = context();
       messageRenderer.openImageViewer(url, name, documentRef, opener, async cursor => {

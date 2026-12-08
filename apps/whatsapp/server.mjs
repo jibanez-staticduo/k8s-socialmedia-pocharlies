@@ -778,6 +778,7 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
       `SELECT a.id,a.message_id,a.mime_type,a.file_name,a.file_type,a.file_size,a.file_url,a.caption
          FROM attachments a JOIN messages m ON m.id=a.message_id
         WHERE m.account=$1 AND m.conversation_id=ANY($2::text[]) AND m.platform='whatsapp'
+          AND COALESCE(NULLIF(a.file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) IS NOT NULL
           AND ${MESSAGE_RETAINED_SQL} AND m.id=ANY($3::${messageIdType}[])`,
       [account.accountId, readIds, ids]
     ) : [];
@@ -1848,6 +1849,20 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         return json(200, { account: a.accountId, chat: conversation.id, status: result.status,
           requested: count(result.requested), recovered: count(result.recovered), placeholderRequests: count(result.placeholderRequests) });
       }
+      if (req.method === 'POST' && path === '/api/messages/media/recover') {
+        const body = await bodyJSON(req);
+        const account = accountParam(body.account);
+        const chat = safeChatId(body.chat);
+        const { message } = await actionMessage(account, chat, body);
+        if (!['IMAGE', 'VIDEO', 'AUDIO', 'PTT', 'DOCUMENT', 'STICKER'].includes(message.message_type))
+          throw fail(404, 'Media message not found');
+        const result = await featureConnector(account, '/messages/media/recover', {
+          body: { chatId: message.conversation_id, messageId: providerMessageId(message) }, timeout: 35000,
+        });
+        if (!['available', 'unavailable', 'retryable', 'too_large', 'busy'].includes(result.status))
+          throw featureError(502, 'UPSTREAM_INVALID', 'Invalid media recovery response');
+        return json(200, { status: result.status });
+      }
       if (req.method === 'GET' && path === '/api/messages/around') {
         const a = accountParam(url.searchParams.get('account')); const chat = safeChatId(url.searchParams.get('chat'));
         const messageId = required(url.searchParams.get('messageId'), 'messageId', 512);
@@ -1911,9 +1926,11 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         const id = path.slice('/api/media/'.length);
         const schema = await getDatabaseSchema(query);
         if (!validDatabaseId(id, schema.attachmentIdType)) throw fail(404, 'Media not found');
-        const rows = await query(`SELECT COALESCE(a.file_url,to_jsonb(a)->>'storage_key') AS ref,a.mime_type,a.file_name FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.id=$1 AND m.account=$2 AND m.conversation_id=ANY($3::text[]) AND m.platform='whatsapp' AND ${MESSAGE_RETAINED_SQL}`, [id, a.accountId, readIds]);
+        const rows = await query(`SELECT COALESCE(NULLIF(a.file_url,''),NULLIF(to_jsonb(a)->>'storage_key','')) AS ref,a.mime_type,a.file_name FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.id=$1 AND m.account=$2 AND m.conversation_id=ANY($3::text[]) AND m.platform='whatsapp' AND ${MESSAGE_RETAINED_SQL}`, [id, a.accountId, readIds]);
         if (!rows.length) throw fail(404, 'Media not found');
-        const media = rows[0]; const upstream = mediaRequest(media.ref, env);
+        const media = rows[0];
+        if (!media.ref) throw fail(404, 'Media not found');
+        const upstream = mediaRequest(media.ref, env);
         const range = req.headers.range;
         if (range && !/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) throw fail(400, 'Invalid media range');
         const headers = { ...upstream.headers, 'accept-encoding': 'identity' };

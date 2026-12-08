@@ -28,9 +28,13 @@ await page.clock.install();
 page.setDefaultTimeout(10000);
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
-const chats = ['empty', 'placeholder', 'populated', 'business', 'delayed-chat', 'delayed-account'].map(id => ({id, name:`Fixture ${id}`}));
+const chats = ['empty', 'placeholder', 'populated', 'business', 'delayed-chat', 'delayed-account', 'media'].map(id => ({id, name:`Fixture ${id}`}));
 const message = (id, text) => ({id, text, type:'TEXT', timestamp:'2026-10-09T12:00:00Z', fromMe:false, attachments:[]});
 const calls = [];
+const mediaCalls = [];
+const photo = (id, additional = {}) => ({ ...message(id, 'Una foto'), type: 'IMAGE', ...additional });
+const attachment = { id: 'download', name: 'picture.jpg', type: 'IMAGE', mimeType: 'image/jpeg', url: '/api/media/download' };
+
 const gets = [];
 const held = new Map();
 const count = key => calls.filter(call => `${call.account}:${call.chat}` === key).length;
@@ -46,12 +50,20 @@ await page.route('**/*', async route => {
     const key = `${url.searchParams.get('account')}:${url.searchParams.get('chat')}`;
     gets.push(key);
     const chat = url.searchParams.get('chat');
+    if (chat === 'media') return json({ messages: [photo('retry-photo'), photo('missing-photo')] });
     return json({messages:chat === 'populated' ? [message('existing', 'Existing populated content')] : chat === 'business' ? [
       {...message('appointment', 'Tu cita es el jueves a las 10:00.\nClinica de ejemplo\nCONFIRMAR\nNO'), type:'TEMPLATEMESSAGE'},
       {...message('confirm', 'CONFIRMAR'), fromMe:true, type:'TEMPLATEBUTTONREPLYMESSAGE', replyToMessageId:'appointment',
         replyPreview:{available:true, type:'TEMPLATEMESSAGE', text:'Tu cita es el jueves a las 10:00. Clinica de ejemplo', senderName:'Clinica de ejemplo'}},
     ] : chat === 'placeholder' ? [message('placeholder', '')] : []});
   }
+  if (url.pathname === '/api/messages/media/recover') {
+    const body = request.postDataJSON();
+    mediaCalls.push(body);
+    return json({ status: body.messageId === 'retry-photo' ? 'available' : 'unavailable' });
+  }
+  if (url.pathname === '/api/messages/around') return json({ messages: [photo('retry-photo', { attachments: [attachment] })] });
+  if (url.pathname === '/api/media/download') return route.fulfill({ status: 200, contentType: 'image/jpeg', body: 'test attachment' });
   if (url.pathname === '/api/messages/recover') {
     assert.equal(request.method(), 'POST');
     const body = request.postDataJSON();
@@ -84,6 +96,18 @@ try {
   await select('populated');
   await label('Existing populated content').waitFor();
   assert.equal(calls.length, 0, 'populated chats must not trigger recovery');
+  await select('media');
+  const recoveredPhoto = page.locator('[data-message-id="retry-photo"]');
+  const missingPhoto = page.locator('[data-message-id="missing-photo"]');
+  await recoveredPhoto.getByRole('button', { name: 'Recuperar archivo' }).click();
+  await recoveredPhoto.locator('.media-image-button').waitFor();
+  await missingPhoto.getByRole('button', { name: 'Recuperar archivo' }).click();
+  await missingPhoto.getByRole('status').filter({ hasText: 'El archivo no está disponible' }).waitFor();
+  assert.equal(await missingPhoto.getByRole('button', { name: 'Recuperar archivo' }).count(), 0);
+  assert.deepEqual(mediaCalls.map(item => [item.account, item.chat, item.messageId]), [
+    ['alpha', 'media', 'retry-photo'], ['alpha', 'media', 'missing-photo'],
+  ]);
+  assert.equal(calls.length, 0, 'media recovery must not request chat history');
   await select('business');
   await page.locator('.message-reply-reference').filter({hasText:'Clinica de ejemplo'}).waitFor();
   assert.match(await page.locator('#messages').innerText(), /Tu cita es el jueves/);

@@ -149,6 +149,31 @@ export async function canonicalConversationId(id: string): Promise<string> {
   return canonical.endsWith('@lid') ? canonical : bare;
 }
 
+/**
+ * Chat IDs proved equivalent by this account's durable PN/LID link. The
+ * reverse lookup verifies the same unique owner before admitting a PN alias.
+ */
+export async function mediaConversationIds(id: string): Promise<string[]> {
+  const bare = stripAccountKey(id);
+  const isPhoneJid = (value: string) => /^\d+@(?:c\.us|s\.whatsapp\.net)$/.test(value);
+  if (isPhoneJid(bare)) {
+    const canonical = await canonicalConversationId(bare);
+    return [...new Set([canonical, ...jidAliases(bare)])].map(accountKey);
+  }
+  if (!/^\d+@lid$/.test(bare)) return [accountKey(bare)];
+
+  const { rows } = await getPool().query<{ wa_chat_id: string | null }>(
+    `SELECT wa_chat_id FROM conversations
+      WHERE account = $1 AND id = $2 AND COALESCE(is_group, false) = false`,
+    [connectorAccount(), accountKey(bare)]
+  );
+  const phone = stripAccountKey(rows[0]?.wa_chat_id || '');
+  if (!isPhoneJid(phone) || await canonicalConversationId(phone) !== bare)
+    return [accountKey(bare)];
+
+  return [bare, ...jidAliases(phone)].map(accountKey);
+}
+
 export interface MessageKeyData {
   waMessageId: string;
   conversationId: string;

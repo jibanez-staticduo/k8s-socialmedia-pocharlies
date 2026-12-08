@@ -42,7 +42,6 @@ import {
   default as makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  downloadMediaMessage,
   WASocket,
   WAMessage,
   WAMessageKey,
@@ -65,6 +64,13 @@ import {
   generateWAMessageFromContent,
 } from '@whiskeysockets/baileys';
 import { normalizeMessageContent } from '@whiskeysockets/baileys/lib/Utils/messages.js';
+import {
+  chatMediaDescriptor,
+  CHAT_MEDIA_TYPES,
+  ChatMediaDownloadError,
+  openChatMedia,
+  type ChatMediaRecoveryStatus,
+} from './chat-media';
 import {
   hasUserMessageContent,
   isViewOnceContent,
@@ -100,6 +106,7 @@ import pino from 'pino';
 import {
   accountKey,
   canonicalConversationId,
+  mediaConversationIds,
   stripAccountKey,
   connectorAccount,
   storeMessage,
@@ -538,9 +545,8 @@ interface IngestOptions {
   source?: IngestSource;
   publishEvent?: boolean;
   /**
-   * Download the media to MinIO + `attachments`. Default: only `live`. A recent
-   * `append` (our own send echoed by Baileys, or a message delivered while
-   * offline) is new too — before 02-10 its media was never stored.
+   * Download the media to MinIO and attachments. Live ingest defaults to
+   * true. Replay callers opt in for recent messages or a scoped recovery.
    */
   storeMedia?: boolean;
   skipMediaDownload?: boolean;
@@ -820,6 +826,10 @@ const OWN_MUTATION_ECHO_MS = 30_000;
  */
 const WA_INBOUND_MEDIA_DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
 const INBOUND_MEDIA_BUFFER = Symbol('inbound media buffering');
+// Cover a short outage during history sync without downloading the account's
+// entire imported archive. Older attachments remain recoverable on demand.
+const HISTORY_MEDIA_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+const HISTORY_MEDIA_QUEUE_LIMIT = 32;
 
 export function inboundMediaMaxBytes(): number {
   // CONTRACT: env.whatsapp-connector.max-inbound-media.v1
@@ -1729,6 +1739,9 @@ export class BaileysClient extends EventEmitter {
     10
   );
   private mediaPersistenceLocks = new Map<string | symbol, Promise<void>>();
+  private readonly pendingHistoryMedia = new Set<string>();
+  private historyMediaTail: Promise<void> = Promise.resolve();
+  private mediaRecoveryInFlight = false;
 
   // me — populated on `connection.update { connection: 'open' }`
   private meJid: string | null = null;
@@ -2196,6 +2209,7 @@ export class BaileysClient extends EventEmitter {
           const result = await this.ingestMessage(m, {
             source: 'baileys_history_sync',
             publishEvent: false,
+            storeMedia: appendMediaEligible(m, Date.now(), HISTORY_MEDIA_MAX_AGE_MS),
             isLatest,
           });
           if (!result.waMessage) continue;
@@ -3084,17 +3098,33 @@ export class BaileysClient extends EventEmitter {
       });
     }
 
-    if (!msgId) return { inserted: false, waMessage };
-
-    this.logger.info(`Stored message ${waMessage.waMessageId} from ${waMessage.senderWaId}`);
-
     const isLiveMedia =
       !options.skipMediaDownload &&
       (waMessage.metadata?.viewOnce === true ||
         Date.now() - (this.historyRecoveryRequestedAt.get(waMessage.conversationId) || 0) <
           5 * 60 * 1000 ||
         (options.storeMedia ?? (options.source || 'live') === 'live')) &&
-      ['IMAGE', 'VIDEO', 'AUDIO', 'PTT', 'DOCUMENT', 'STICKER'].includes(waMessage.messageType);
+      CHAT_MEDIA_TYPES.includes(waMessage.messageType);
+
+    const historicalMedia =
+      options.source === 'baileys_history_sync' && waMessage.metadata?.viewOnce !== true;
+    if (isLiveMedia && (historicalMedia || !msgId) && chatMediaDescriptor(msg)) {
+      // The message row and attachment have independent lifecycles. Replays
+      // can fill a missing attachment without emitting a duplicate message.
+      if (msgId) this.queueHistoryMedia(msg, msgId, waMessage.messageType, waMessage.content || undefined);
+      else {
+        const conversationIds = await mediaConversationIds(normalizedChatId);
+        const existing = conversationIds.includes(accountKey(waMessage.conversationId))
+          ? await this.findChatMedia(conversationIds, waMessage.waMessageId)
+          : undefined;
+        if (existing && !existing.has_file && existing.message_type === waMessage.messageType)
+          this.queueHistoryMedia(msg, existing.id, existing.message_type, existing.content || undefined);
+      }
+    }
+    if (!msgId) return { inserted: false, waMessage };
+
+    this.logger.info(`Stored message ${waMessage.waMessageId} from ${waMessage.senderWaId}`);
+
     if (isLiveMedia && waMessage.metadata?.viewOnce === true) {
       // Capture while the received payload is still available, before publishing.
       await this.downloadAndStoreMedia(
@@ -3102,10 +3132,8 @@ export class BaileysClient extends EventEmitter {
         msgId,
         waMessage.messageType,
         waMessage.content || undefined
-      ).catch(error =>
-        this.logger.warn(
-          `View-once media capture failed for ${waMessage.waMessageId}: ${error?.message || error}`
-        )
+      ).catch(() =>
+        this.logger.warn('View-once media capture failed')
       );
     } else if (
       isLiveMedia &&
@@ -3130,18 +3158,14 @@ export class BaileysClient extends EventEmitter {
         logger: this.logger,
         logRef: waMessage.waMessageId,
       });
-    } else if (isLiveMedia) {
+    } else if (isLiveMedia && !historicalMedia) {
       // Non-audio media (images/docs/stickers/video): unchanged fire-and-forget.
       this.downloadAndStoreMedia(
         msg,
         msgId,
         waMessage.messageType,
         waMessage.content || undefined
-      ).catch(err =>
-        this.logger.warn(
-          `Media download failed for ${waMessage.waMessageId}: ${err?.message || err}`
-        )
-      );
+      ).catch(() => this.logger.warn('Media persistence failed'));
     }
 
     if (options.publishEvent !== false) {
@@ -3437,19 +3461,25 @@ export class BaileysClient extends EventEmitter {
     mimeType?: string,
     fileName?: string,
     caption?: string,
-    durationSeconds?: number
+    durationSeconds?: number,
+    retainOnly = false
   ): Promise<StoredMediaInfo> {
     const db = await getPool().connect();
     try {
       await db.query('BEGIN');
       const message = await db.query(
-        `SELECT id FROM messages WHERE id=$1 AND account=$2 AND platform='whatsapp' FOR UPDATE`,
-        [messageId, connectorAccount()]
+        `SELECT id FROM messages WHERE id=$1 AND account=$2 AND platform='whatsapp'
+          AND (NOT $3::boolean OR (NOT COALESCE(is_deleted, false)
+            AND (metadata->>'deleted_for_me') IS DISTINCT FROM 'true'))
+          FOR UPDATE`,
+        [messageId, connectorAccount(), retainOnly]
       );
       if (!message.rows.length) throw new Error('Sent media message row unavailable');
       const existing = await db.query(
-        `SELECT file_url, file_size, mime_type, file_name FROM attachments
-          WHERE message_id=$1 ORDER BY id DESC LIMIT 1`,
+        `SELECT COALESCE(NULLIF(file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) AS file_url, file_size, mime_type, file_name
+           FROM attachments a WHERE message_id=$1
+            AND COALESCE(NULLIF(file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) IS NOT NULL
+           ORDER BY id DESC LIMIT 1`,
         [messageId]
       );
       if (existing.rows[0]?.file_url) {
@@ -3502,16 +3532,95 @@ export class BaileysClient extends EventEmitter {
     }
   }
 
+  private async findChatMedia(conversationIds: string[], messageId: string) {
+    const { rows } = await getPool().query<{
+      id: string;
+      message_type: string;
+      content: string | null;
+      has_file: boolean;
+    }>(
+      `SELECT m.id, m.message_type, m.content,
+              EXISTS (SELECT 1 FROM attachments a WHERE a.message_id=m.id
+                AND COALESCE(NULLIF(a.file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) IS NOT NULL) AS has_file
+         FROM messages m
+        WHERE m.account=$1 AND m.platform='whatsapp' AND m.conversation_id=ANY($2::text[])
+          AND m.wa_message_id=$3 AND m.message_type=ANY($4::text[])
+          AND NOT COALESCE(m.is_deleted, false)
+          AND (m.metadata->>'deleted_for_me') IS DISTINCT FROM 'true'
+        LIMIT 1`,
+      [connectorAccount(), conversationIds, accountKey(messageId), CHAT_MEDIA_TYPES]
+    );
+    return rows[0];
+  }
+
+  private queueHistoryMedia(msg: WAMessage, id: string, type: string, caption?: string): void {
+    if (this.pendingHistoryMedia.size >= HISTORY_MEDIA_QUEUE_LIMIT || this.pendingHistoryMedia.has(id)) return;
+    this.pendingHistoryMedia.add(id);
+    // Only the active replay enters the shared buffering lock, so live media
+    // can run between replay downloads.
+    this.historyMediaTail = this.historyMediaTail.then(async () => {
+      try {
+        await this.downloadAndStoreMedia(msg, id, type, caption, { retainOnly: true });
+      } catch {
+        this.logger.warn('History media persistence failed');
+      } finally {
+        this.pendingHistoryMedia.delete(id);
+      }
+    });
+  }
+
+  /** Retry only the selected account/chat attachment using its original provider key. */
+  async recoverChatMedia(chatId: string, messageId: string): Promise<{ status: ChatMediaRecoveryStatus }> {
+    const bare = typeof chatId === 'string' ? stripAccountKey(chatId) : '';
+    if (!/^\d+(?:-\d+)?@(?:lid|c\.us|s\.whatsapp\.net|g\.us)$/.test(bare) ||
+        typeof messageId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(messageId))
+      throw new MessageMutationError('Invalid chat or message', 400, 'invalid_request');
+    if (!this.ingest) throw new MessageMutationError('Media ingest disabled', 403, 'forbidden');
+    const conversationIds = await mediaConversationIds(bare);
+    const row = await this.findChatMedia(conversationIds, messageId);
+    if (!row) throw new MessageMutationError('Media message not found', 404, 'not_found');
+    if (row.has_file) return { status: 'available' };
+    if (this.mediaRecoveryInFlight || this.pendingHistoryMedia.has(row.id) ||
+        this.mediaPersistenceLocks.has(row.id) || this.mediaPersistenceLocks.has(INBOUND_MEDIA_BUFFER))
+      return { status: 'busy' };
+    this.mediaRecoveryInFlight = true;
+    try {
+      const message = await getRawWAMessage(messageId, conversationIds);
+      const originalChat = message?.key.remoteJid;
+      if (!message || !originalChat || !chatMediaDescriptor(message)) return { status: 'unavailable' };
+      const original = this.normalizeJid(jidNormalizedUser(originalChat));
+      const mediaType = row.message_type === 'PTT' ? 'AUDIO' : row.message_type;
+      if (novedadesKind(message.key) || this.convertMessage(message)?.messageType !== mediaType)
+        return { status: 'unavailable' };
+      if (!conversationIds.includes(accountKey(original)))
+        return { status: 'unavailable' };
+      const media = await this.downloadAndStoreMedia(message, row.id, row.message_type, row.content || undefined, {
+        strict: true,
+        retainOnly: true,
+      });
+      return { status: media ? 'available' : 'retryable' };
+    } catch (error) {
+      if (error instanceof ChatMediaDownloadError) return { status: error.status };
+      this.logger.warn('Selected media persistence failed');
+      return { status: 'retryable' };
+    } finally {
+      this.mediaRecoveryInFlight = false;
+    }
+  }
+
   private async downloadAndStoreMedia(
     msg: WAMessage,
     messageId: string,
     messageType: string,
-    caption?: string
+    caption?: string,
+    options: { strict?: boolean; retainOnly?: boolean } = {}
   ): Promise<StoredMediaInfo | null> {
-    return this.withMediaPersistenceLock(msg.key?.id || messageId, async () => {
+    return this.withMediaPersistenceLock(messageId, async () => {
       const existing = await getPool().query(
-        `SELECT file_url, file_size, mime_type, file_name FROM attachments
-          WHERE message_id=$1 ORDER BY id DESC LIMIT 1`,
+        `SELECT COALESCE(NULLIF(file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) AS file_url, file_size, mime_type, file_name
+           FROM attachments a WHERE message_id=$1
+            AND COALESCE(NULLIF(file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) IS NOT NULL
+           ORDER BY id DESC LIMIT 1`,
         [messageId]
       );
       if (existing.rows[0]?.file_url) {
@@ -3532,7 +3641,7 @@ export class BaileysClient extends EventEmitter {
         };
       }
       return this.withMediaPersistenceLock(INBOUND_MEDIA_BUFFER, () =>
-        this.downloadAndStoreMediaUnlocked(msg, messageId, messageType, caption)
+        this.downloadAndStoreMediaUnlocked(msg, messageId, messageType, caption, options)
       );
     });
   }
@@ -3541,39 +3650,33 @@ export class BaileysClient extends EventEmitter {
     msg: WAMessage,
     messageId: string,
     messageType: string,
-    caption?: string
+    caption: string | undefined,
+    options: { strict?: boolean; retainOnly?: boolean }
   ): Promise<StoredMediaInfo | null> {
-    const timeoutMs = parseInt(process.env.WA_MEDIA_DOWNLOAD_TIMEOUT_MS || '30000', 10);
+    const configuredTimeout = Number.parseInt(process.env.WA_MEDIA_DOWNLOAD_TIMEOUT_MS || '', 10);
+    const timeoutMs = Number.isSafeInteger(configuredTimeout) && configuredTimeout > 0
+      ? Math.min(configuredTimeout, options.strict ? 30000 : 60000)
+      : 30000;
     const maxBytes = inboundMediaMaxBytes();
-    const declared = declaredMediaBytes(msg);
-    if (declared > maxBytes) {
-      this.logger.warn(
-        `Skipping oversized media ${msg.key?.id} (${declared} bytes > cap ${maxBytes})`
-      );
-      return null;
-    }
-
+    const media = chatMediaDescriptor(msg);
     let buffer: Buffer;
     try {
-      // Bounded stream read: an oversized media (lying or honest metadata) is
-      // cut off at `maxBytes` instead of OOM-killing the pod (SC-6631).
+      if (!media) throw new ChatMediaDownloadError('unavailable');
+      if (declaredMediaBytes(msg) > maxBytes) throw new ChatMediaDownloadError('too_large');
+
+      const deadline = AbortSignal.timeout(timeoutMs);
       buffer = await readNovedadesMediaStream(
-        () =>
-          downloadMediaMessage(
-            msg,
-            'stream',
-            {},
-            { logger: this.logger as any, reuploadRequest: this.sock!.updateMediaMessage }
-          ),
-        timeoutMs,
-        maxBytes
+        () => openChatMedia(msg, deadline), timeoutMs, maxBytes
       );
-    } catch (e: any) {
-      this.logger.warn(`downloadMedia failed for ${msg.key?.id}: ${e?.message || e}`);
-      return null;
-    }
-    if (!buffer || !buffer.length) {
-      this.logger.warn(`downloadMedia returned empty for ${msg.key?.id}`);
+      if (!buffer.length || (media.fileSha256?.length === 32 &&
+          !createHash('sha256').update(buffer).digest().equals(media.fileSha256)))
+        throw new ChatMediaDownloadError('retryable');
+    } catch (error) {
+      const failure = error instanceof ChatMediaDownloadError ? error :
+        new ChatMediaDownloadError(error instanceof NovedadesReaderError &&
+          error.code === 'NOVEDADES_MEDIA_TOO_LARGE' ? 'too_large' : 'retryable');
+      this.logger.warn(`Media download outcome: ${failure.status}`);
+      if (options.strict) throw failure;
       return null;
     }
 
@@ -3593,11 +3696,10 @@ export class BaileysClient extends EventEmitter {
       mimeType,
       fileName,
       caption,
-      durationSeconds
+      durationSeconds,
+      options.retainOnly
     );
-    this.logger.info(
-      `Stored media ${stored.storageKey} (${stored.fileSize} bytes) for msg ${messageId}`
-    );
+    this.logger.info('Stored media attachment');
     return stored;
   }
 
@@ -9599,9 +9701,7 @@ export class BaileysClient extends EventEmitter {
 
   /**
    * Read stored status/channel media without receipts, re-upload requests or writes.
-   * rc13 does not forward AbortSignal to fetch, nor propagate output destruction
-   * to its private HTTP stream. The deadline bounds caller wait; we destroy the
-   * returned stream (also when late) and retain at most the cap in collected chunks.
+   * Use the same CDN policy and abortable transport as chat media.
    */
   async downloadNovedadesMedia(
     message: WAMessage
@@ -9634,10 +9734,9 @@ export class BaileysClient extends EventEmitter {
         413
       );
     try {
-      // Omitting ctx avoids provider logging of message keys and re-upload writes.
+      const deadline = AbortSignal.timeout(timeoutMs);
       const buffer = await readNovedadesMediaStream(
-        () => downloadMediaMessage(message, 'stream', {}),
-        timeoutMs
+        () => openChatMedia({ ...message, message: content }, deadline), timeoutMs
       );
       return buffer.length ? { buffer, ...this.mediaMetaFromMessage(message) } : null;
     } catch (error) {

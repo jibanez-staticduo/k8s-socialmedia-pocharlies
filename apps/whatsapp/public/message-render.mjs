@@ -1,5 +1,6 @@
 import { createMediaDownloadPolicy } from './settings-ui.mjs';
 import { installMediaViewerZoom } from './media-viewer-zoom.mjs';
+import { isMediaMessage } from './history-recovery.mjs';
 
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const FORMAT_TYPES = { '*': 'strong', '_': 'em', '~': 'del' };
@@ -16,6 +17,7 @@ const MESSAGE_KINDS = {
   IMAGE: { label: 'Foto', icon: 'image' },
   VIDEO: { label: 'Vídeo', icon: 'video' },
   AUDIO: { label: 'Audio', icon: 'audio' },
+  PTT: { label: 'Audio', icon: 'audio' },
   DOCUMENT: { label: 'Documento', icon: 'document' },
   STICKER: { label: 'Pegatina', icon: 'sticker' },
   POLL: { label: 'Encuesta', icon: 'poll' },
@@ -1176,6 +1178,7 @@ function messageRenderSignature(message) {
     deletedAt: message?.deletedAt ?? null,
     reactions: message?.reactions ?? [],
     attachments: Array.isArray(message?.attachments) ? message.attachments : [],
+    mediaRecovery: message?.mediaRecovery ?? null,
     linkPreview: message?.linkPreview ?? null,
   };
   try { return JSON.stringify(stable); } catch { return ''; }
@@ -1195,7 +1198,7 @@ function messageBubbleClass(message) {
   return classes.join(' ');
 }
 
-export function renderMessage(message, { document: documentRef = globalThis.document, showSenderNames = false, mediaPolicy, onImageOpen } = {}) {
+export function renderMessage(message, { document: documentRef = globalThis.document, showSenderNames = false, mediaPolicy, onImageOpen, onRecoverMedia } = {}) {
   const fromMe = message?.fromMe === true;
   const bubble = makeElement(documentRef, 'article', messageBubbleClass(message));
   if (message?.id != null) bubble.dataset.messageId = String(message.id);
@@ -1318,7 +1321,33 @@ export function renderMessage(message, { document: documentRef = globalThis.docu
       : attachment;
     bubble.append(createAttachmentElement(shownAttachment, { document: documentRef, mediaPolicy, onImageOpen }));
   }
-  if (!text && !attachments.length && !['contact', 'poll', 'event'].includes(metadata.kind)) bubble.append(messageKindLine(documentRef, message?.type, '', { unavailable: !MESSAGE_KINDS[messageType(message?.type)] }));
+  const missingMedia = !message?.isDeleted && isMediaMessage(message) &&
+    !attachments.some(attachment => attachment.previewOnly !== true);
+  if (missingMedia) {
+    const status = message.mediaRecovery;
+    if (!attachments.length)
+      bubble.append(messageKindLine(documentRef, message.type, `${MESSAGE_KINDS[message.type].label} no disponible`));
+    const label = {
+      pending: 'Recuperando archivo…',
+      unavailable: 'El archivo no está disponible en WhatsApp o en el historial guardado.',
+      too_large: 'El archivo supera el límite de descarga.',
+      retryable: 'No se pudo recuperar el archivo. Puedes reintentar.',
+      busy: 'Hay una recuperación en curso. Puedes reintentar.',
+    }[status] || (attachments.length ? 'Solo vista previa' : '');
+    if (label) {
+      const note = makeElement(documentRef, 'span', 'message-media-recovery-note', label);
+      note.setAttribute('role', 'status');
+      bubble.append(note);
+    }
+    if (onRecoverMedia && !['pending', 'unavailable', 'too_large'].includes(status)) {
+      const retry = makeElement(documentRef, 'button', 'text-button', 'Recuperar archivo');
+      retry.type = 'button';
+      retry.onclick = () => void onRecoverMedia(message.id);
+      bubble.append(retry);
+    }
+  } else if (!text && !attachments.length && !['contact', 'poll', 'event'].includes(metadata.kind)) {
+    bubble.append(messageKindLine(documentRef, message?.type, '', { unavailable: !MESSAGE_KINDS[messageType(message?.type)] }));
+  }
   const meta = makeElement(documentRef, 'div', 'message-meta');
   const time = formatMessageTime(message?.timestamp);
   if (time) {
@@ -1423,7 +1452,7 @@ export function reconcileMessageList(container, messages, options = {}) {
       syncSenderHeader(previous, message, options.showSenderNames === true, documentRef);
       if (container.children?.[cursor] !== previous) container.insertBefore(previous, reference);
     } else {
-      container.insertBefore(renderMessage(message, { document: documentRef, showSenderNames: options.showSenderNames === true, mediaPolicy: options.mediaPolicy, onImageOpen: options.onImageOpen }), reference);
+      container.insertBefore(renderMessage(message, { document: documentRef, showSenderNames: options.showSenderNames === true, mediaPolicy: options.mediaPolicy, onImageOpen: options.onImageOpen, onRecoverMedia: options.onRecoverMedia }), reference);
     }
     cursor += 1;
   }

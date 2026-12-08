@@ -254,3 +254,40 @@ index 7db586315d0c7092937a818adf09b69b7d2433e6..60d164b51002f0e08f836dd57c97bc9e
 +    return createHmac('sha256', nctSalt).update(recipientLid, 'utf8').digest();
 +}
  //# sourceMappingURL=tc-token-utils.js.map
+diff --git a/lib/Utils/messages-media.js b/lib/Utils/messages-media.js
+--- a/lib/Utils/messages-media.js
++++ b/lib/Utils/messages-media.js
+@@ -5,7 +5,7 @@
+ import { createReadStream, createWriteStream, promises as fs, WriteStream } from 'fs';
+ import { tmpdir } from 'os';
+ import { join } from 'path';
+-import { Readable, Transform } from 'stream';
++import { pipeline, Readable, Transform } from 'stream';
+ import { URL } from 'url';
+ import { proto } from '../../WAProto/index.js';
+ import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP } from '../Defaults/index.js';
+@@ -298,9 +298,12 @@
+     const response = await fetch(url.toString(), {
+         dispatcher: options.dispatcher,
+         method: 'GET',
+-        headers: options.headers
++        headers: options.headers,
++        redirect: options.redirect,
++        signal: options.signal
+     });
+     if (!response.ok) {
++        await response.body?.cancel();
+         throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } });
+     }
+     // @ts-ignore Node18+ Readable.fromWeb exists
+@@ -512,7 +515,9 @@
+             }
+         }
+     });
+-    return fetched.pipe(output, { end: true });
++    // Tearing down the decrypted stream must also release the HTTP body.
++    pipeline(fetched, output, () => {});
++    return output;
+ };
+ export function extensionForMediaMessage(message) {
+     const getExtension = (mimetype) => mimetype.split(';')[0]?.split('/')[1];

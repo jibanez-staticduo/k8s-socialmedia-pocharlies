@@ -467,3 +467,202 @@ test('history recovery HTTP requires authentication and a chat, and returns the 
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+test('history and duplicate replay both queue missing media without publishing a duplicate', async () => {
+  let inserted = true;
+  const db = stubPool((sql, params) => {
+    if (/INSERT INTO messages/.test(sql)) return inserted ? [{ id: 'saved-id' }] : [];
+    if (/EXISTS \(SELECT 1 FROM attachments/.test(sql)) {
+      assert.deepEqual(params.slice(0, 3), ['professional', ['professional:123@lid'], 'professional:REAL']);
+      return [{ id: 'saved-id', message_type: 'IMAGE', has_file: false }];
+    }
+    return [];
+  });
+  try {
+    const { client, internals } = harness();
+    internals.persistDurablePayload = async () => true;
+    internals.ensureConversationAvatarIfMissing = async () => {};
+    internals.ensureParticipantAvatarIfMissing = async () => {};
+    const downloads: string[] = [];
+    let release!: () => void;
+    internals.downloadAndStoreMedia = async (_msg: WAMessage, id: string, type: string, _caption: string, options: unknown) => {
+      downloads.push(id);
+      assert.equal(type, 'IMAGE');
+      assert.deepEqual(options, { retainOnly: true });
+      await new Promise<void>(resolve => { release = resolve; });
+    };
+    let messages = 0;
+    client.on('message', () => messages++);
+    const media = message({ imageMessage: { mediaKey: new Uint8Array(32), directPath: '/encrypted' } });
+    const options = { source: 'baileys_history_sync', publishEvent: false, storeMedia: true };
+    assert.equal((await internals.ingestMessage(media, options)).inserted, true);
+    inserted = false;
+    assert.equal((await internals.ingestMessage(media, options)).inserted, false);
+    assert.deepEqual(downloads, ['saved-id'], 'an in-flight attempt is shared');
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    await internals.ingestMessage(media, options);
+    assert.deepEqual(downloads, ['saved-id', 'saved-id'], 'later duplicate can fill an attachment');
+    release();
+    assert.equal(messages, 0);
+  } finally { db.restore(); }
+});
+
+test('selected recovery uses the scoped durable provider key and declines missing, foreign, or partial payloads', async () => {
+  const descriptor = { imageMessage: { mediaKey: new Uint8Array(32), url: 'https://cdn.invalid/file' } };
+  let key = { id: 'REAL', remoteJid: '123@lid', fromMe: false, participant: '987@lid' };
+  let payload = toDurablePayload(descriptor);
+  let attached = false;
+  const db = stubPool((sql, params) => {
+    if (/EXISTS \(SELECT 1 FROM attachments/.test(sql)) {
+      assert.match(sql, /m.account=\$1.*m.platform='whatsapp'.*m.conversation_id=ANY/s);
+      assert.match(sql, /deleted_for_me/);
+      assert.equal(params[0], 'professional');
+      assert.equal(params[2], 'professional:REAL');
+      return (params[1] as string[]).includes('professional:123@lid')
+        ? [{ id: 'media-row', conversation_id: 'professional:123@lid', message_type: 'IMAGE', has_file: attached }]
+        : [];
+    }
+    if (/FROM whatsapp_message_payloads/.test(sql)) {
+      assert.deepEqual(params.slice(0, 3), ['professional:REAL', 'professional', ['professional:123@lid']]);
+      return payload ? [{ message_key: key, message_payload: payload }] : [];
+    }
+    return [];
+  });
+  try {
+    const { client, internals, history, resends } = harness();
+    let attempts = 0;
+    internals.downloadAndStoreMedia = async (item: WAMessage, id: string) => {
+      assert.equal(id, 'media-row');
+      assert.deepEqual(item.key, key);
+      assert.equal(item.message?.imageMessage?.mediaKey?.length, 32);
+      attempts++;
+      return { fileSize: 1, storageKey: 'example' };
+    };
+    await assert.rejects(client.recoverChatMedia('456@lid', 'REAL'), { status: 404 });
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'available');
+    attached = true;
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'available');
+    attached = false;
+    key = { ...key, remoteJid: '456@lid' };
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'unavailable');
+    key = { ...key, remoteJid: '123@lid' };
+    payload = toDurablePayload({ imageMessage: { jpegThumbnail: new Uint8Array([0xff, 0xd8]) } });
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'unavailable');
+    payload = null;
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'unavailable');
+    assert.equal(attempts, 1);
+    assert.equal(history.length + resends.length, 0);
+  } finally { db.restore(); }
+});
+
+test('media replay and manual recovery share an unambiguous account-scoped PN/LID pair', async () => {
+  const account = 'professional';
+  const pn = '55512345@c.us';
+  const rawPn = '55512345@s.whatsapp.net';
+  const lid = '123@lid';
+  const otherLid = '456@lid';
+  const legacyChat = `${account}:${pn}`;
+  const canonicalChat = `${account}:${lid}`;
+  const legacyId = 'legacy-row';
+  const descriptor = { imageMessage: { mediaKey: new Uint8Array(32), directPath: '/encrypted' } };
+  const msg = { ...message(descriptor), key: { id: 'REAL', remoteJid: rawPn, fromMe: false } };
+  let key = msg.key;
+  let ambiguous = false;
+  let rowAccount = account;
+  let rowProviderId = `${account}:REAL`;
+  let payloadAccount = account;
+  let payloadChat = canonicalChat;
+  const db = stubPool((sql, params) => {
+    if (/SELECT wa_chat_id FROM conversations/.test(sql)) {
+      return params.includes(account) && params.includes(canonicalChat) ? [{ wa_chat_id: `${account}:${rawPn}` }] : [];
+    }
+    if (/SELECT id FROM conversations/.test(sql) && sql.includes("LIKE '%@lid'")) {
+      assert.equal(params[0], account);
+      if (!(params[1] as string[]).includes(`${account}:${rawPn}`)) return [];
+      return ambiguous ? [{ id: canonicalChat }, { id: `${account}:${otherLid}` }] : [{ id: canonicalChat }];
+    }
+    if (/EXISTS \(SELECT 1 FROM attachments/.test(sql)) {
+      if (params[0] !== rowAccount || params[2] !== rowProviderId || !(params[1] as string[]).includes(legacyChat)) return [];
+      return [{ id: legacyId, conversation_id: legacyChat, message_type: 'IMAGE', has_file: false }];
+    }
+    if (/SELECT message_key, message_payload/.test(sql)) {
+      const chats = Array.isArray(params[2]) ? params[2] : [params[2]];
+      if (params[0] !== `${account}:REAL` || params[1] !== payloadAccount || !chats.includes(payloadChat)) return [];
+      return [{ message_key: key, message_payload: toDurablePayload(descriptor) }];
+    }
+    return [];
+  });
+  const connect = pg.Pool.prototype.connect;
+  (pg.Pool.prototype as any).connect = async () => ({
+    query: async (sql: string) => ({
+      rows: sql.includes('SELECT wa_chat_id') ? [{ wa_chat_id: `${account}:${rawPn}` }] : [],
+    }),
+    release() {},
+  });
+  try {
+    const { client, internals, history, resends } = harness();
+    const writes: string[] = [];
+    const downloads: string[] = [];
+    internals.persistDurablePayload = async (_msg: WAMessage, chat: string) => { writes.push(chat); };
+    internals.ensureConversationAvatarIfMissing = async () => {};
+    internals.ensureParticipantAvatarIfMissing = async () => {};
+    internals.downloadAndStoreMedia = async (item: WAMessage, id: string) => {
+      assert.deepEqual(item.key, key);
+      downloads.push(id);
+      return { fileSize: 1, storageKey: 'example' };
+    };
+    client.on('message', () => assert.fail('attachment recovery must not republish a message'));
+    const replay = async (event = msg) => {
+      const result = await internals.ingestMessage(event, {
+        source: 'baileys_history_sync', publishEvent: false, storeMedia: true,
+      });
+      assert.equal(result.inserted, false);
+      await internals.historyMediaTail;
+    };
+
+    await replay();
+    assert.deepEqual(writes, [lid]);
+    const replayDownloads = downloads.slice();
+    const manualFromPn = await client.recoverChatMedia(legacyChat, 'REAL');
+    assert.deepEqual({ replayDownloads, manualFromPn }, {
+      replayDownloads: [legacyId], manualFromPn: { status: 'available' },
+    });
+    assert.equal((await client.recoverChatMedia(canonicalChat, 'REAL')).status, 'available');
+    key = { ...msg.key, remoteJid: lid };
+    await replay({ ...msg, key });
+    payloadChat = legacyChat;
+    assert.equal((await client.recoverChatMedia(canonicalChat, 'REAL')).status, 'available');
+    payloadChat = canonicalChat;
+    assert.deepEqual(downloads, Array(5).fill(legacyId));
+
+    ambiguous = true;
+    key = { ...msg.key, remoteJid: lid };
+    await replay({ ...msg, key });
+    await assert.rejects(client.recoverChatMedia(canonicalChat, 'REAL'), { status: 404 });
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    ambiguous = false;
+    key = { ...msg.key, remoteJid: otherLid };
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    key = { ...msg.key, id: 'WRONG' };
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    key = msg.key;
+    payloadChat = `${account}:${otherLid}`;
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    payloadChat = canonicalChat;
+    payloadAccount = 'personal';
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    rowAccount = 'personal';
+    await replay();
+    await assert.rejects(client.recoverChatMedia(legacyChat, 'REAL'), { status: 404 });
+    rowAccount = account;
+    rowProviderId = `${account}:WRONG`;
+    await replay();
+    await assert.rejects(client.recoverChatMedia(legacyChat, 'REAL'), { status: 404 });
+    assert.deepEqual(downloads, Array(5).fill(legacyId));
+    assert.equal(history.length + resends.length, 0);
+  } finally {
+    pg.Pool.prototype.connect = connect;
+    db.restore();
+  }
+});
