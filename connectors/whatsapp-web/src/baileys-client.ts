@@ -2758,7 +2758,14 @@ export class BaileysClient extends EventEmitter {
     this.ready = false;
     this.lastState = 'RECONNECTING';
     await this.destroyCurrentSocket(reason);
-    await this.connect();
+    try {
+      await this.connect();
+    } catch (error) {
+      // Schema initialization runs before the socket and its watchdog exist.
+      // PostgreSQL can reject that first attempt while replaying crash recovery.
+      if (!(error instanceof Error && 'code' in error && error.code === '57P03')) throw error;
+      this.scheduleReconnect('PostgreSQL unavailable (57P03)');
+    }
   }
 
   // ---------------------------------------------------------------------------
