@@ -42,7 +42,6 @@ import {
   default as makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  downloadMediaMessage,
   WASocket,
   WAMessage,
   WAMessageKey,
@@ -3561,7 +3560,7 @@ export class BaileysClient extends EventEmitter {
     // can run between replay downloads.
     this.historyMediaTail = this.historyMediaTail.then(async () => {
       try {
-        await this.downloadAndStoreMedia(msg, id, type, caption, { reupload: false, retainOnly: true });
+        await this.downloadAndStoreMedia(msg, id, type, caption, { retainOnly: true });
       } catch {
         this.logger.warn('History media persistence failed');
       } finally {
@@ -3614,7 +3613,7 @@ export class BaileysClient extends EventEmitter {
     messageId: string,
     messageType: string,
     caption?: string,
-    options: { reupload?: boolean; strict?: boolean; retainOnly?: boolean } = {}
+    options: { strict?: boolean; retainOnly?: boolean } = {}
   ): Promise<StoredMediaInfo | null> {
     return this.withMediaPersistenceLock(messageId, async () => {
       const existing = await getPool().query(
@@ -3652,7 +3651,7 @@ export class BaileysClient extends EventEmitter {
     messageId: string,
     messageType: string,
     caption: string | undefined,
-    options: { reupload?: boolean; strict?: boolean; retainOnly?: boolean }
+    options: { strict?: boolean; retainOnly?: boolean }
   ): Promise<StoredMediaInfo | null> {
     const configuredTimeout = Number.parseInt(process.env.WA_MEDIA_DOWNLOAD_TIMEOUT_MS || '', 10);
     const timeoutMs = Number.isSafeInteger(configuredTimeout) && configuredTimeout > 0
@@ -3665,18 +3664,9 @@ export class BaileysClient extends EventEmitter {
       if (!media) throw new ChatMediaDownloadError('unavailable');
       if (declaredMediaBytes(msg) > maxBytes) throw new ChatMediaDownloadError('too_large');
 
-      const sock = this.sock;
       const deadline = AbortSignal.timeout(timeoutMs);
       buffer = await readNovedadesMediaStream(
-        () => openChatMedia(
-          msg,
-          options.reupload !== false && sock && this.isConnected() && !novedadesKind(msg.key)
-            ? message => sock.updateMediaMessage(message)
-            : undefined,
-          deadline
-        ),
-        timeoutMs,
-        maxBytes
+        () => openChatMedia(msg, deadline), timeoutMs, maxBytes
       );
       if (!buffer.length || (media.fileSha256?.length === 32 &&
           !createHash('sha256').update(buffer).digest().equals(media.fileSha256)))
@@ -9711,9 +9701,7 @@ export class BaileysClient extends EventEmitter {
 
   /**
    * Read stored status/channel media without receipts, re-upload requests or writes.
-   * rc13 does not forward AbortSignal to fetch, nor propagate output destruction
-   * to its private HTTP stream. The deadline bounds caller wait; we destroy the
-   * returned stream (also when late) and retain at most the cap in collected chunks.
+   * Use the same CDN policy and abortable transport as chat media.
    */
   async downloadNovedadesMedia(
     message: WAMessage
@@ -9746,10 +9734,9 @@ export class BaileysClient extends EventEmitter {
         413
       );
     try {
-      // Omitting ctx avoids provider logging of message keys and re-upload writes.
+      const deadline = AbortSignal.timeout(timeoutMs);
       const buffer = await readNovedadesMediaStream(
-        () => downloadMediaMessage(message, 'stream', {}),
-        timeoutMs
+        () => openChatMedia({ ...message, message: content }, deadline), timeoutMs
       );
       return buffer.length ? { buffer, ...this.mediaMetaFromMessage(message) } : null;
     } catch (error) {

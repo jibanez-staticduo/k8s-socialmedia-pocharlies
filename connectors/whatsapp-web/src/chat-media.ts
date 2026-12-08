@@ -1,4 +1,9 @@
-import { downloadMediaMessage, normalizeMessageContent, proto, type WAMessage } from '@whiskeysockets/baileys';
+import {
+  DEF_MEDIA_HOST,
+  downloadContentFromMessage,
+  normalizeMessageContent,
+  type WAMessage,
+} from '@whiskeysockets/baileys';
 
 export const CHAT_MEDIA_TYPES = ['IMAGE', 'VIDEO', 'AUDIO', 'PTT', 'DOCUMENT', 'STICKER'];
 
@@ -10,42 +15,57 @@ export class ChatMediaDownloadError extends Error {
   }
 }
 
-export function chatMediaDescriptor(message: WAMessage) {
+function chatMediaContent(message: WAMessage) {
   const content = normalizeMessageContent(message.message);
-  const media = content?.imageMessage || content?.videoMessage || content?.audioMessage ||
-    content?.documentMessage || content?.stickerMessage;
-  return media?.mediaKey?.length === 32 && (media.directPath || media.url) ? media : undefined;
+  const fields = ['image', 'video', 'audio', 'document', 'sticker'] as const;
+  const type = fields.find(field => content?.[`${field}Message`]);
+  if (!type) return undefined;
+  const media = content?.[`${type}Message`];
+  if (!media || media.mediaKey?.length !== 32 || !(media.directPath || media.url)) return undefined;
+  return { type, media, mediaKey: media.mediaKey };
 }
 
-function statusCode(error: unknown): number | undefined {
-  const value = error as { status?: number; output?: { statusCode?: number } } | undefined;
-  return value?.output?.statusCode ?? value?.status;
+export function chatMediaDescriptor(message: WAMessage) {
+  return chatMediaContent(message)?.media;
 }
 
-export async function openChatMedia(
-  message: WAMessage,
-  reupload?: (message: WAMessage) => Promise<WAMessage>,
-  deadline?: AbortSignal
-) {
-  const open = (value: WAMessage) => downloadMediaMessage(value, 'stream', {});
-  try {
-    return await open(message);
-  } catch (error) {
-    // rc13 checks error.status, while its fetch transport throws Boom.
-    if (!reupload || deadline?.aborted || ![404, 410].includes(statusCode(error) ?? 0)) throw error;
-  }
+// Only the attachment CDN hosts are needed here. Keep this narrower than the
+// avatar policy, which also accepts Meta's general-purpose image hosts.
+function attachmentUrl(value: string): URL {
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
+      !/^(?:mmg(?:-fna)?|(?:[a-z0-9-]+\.)+(?:cdn|fna))\.whatsapp\.net$/.test(url.hostname))
+    throw new ChatMediaDownloadError('unavailable');
+  return url;
+}
 
-  // updateMediaMessage mutates its argument. Keep the saved provider payload
-  // intact while preserving the original LID/PN, participant and wrapper.
-  const copy = { ...message, message: proto.Message.fromObject(message.message!) };
-  let refreshed: WAMessage;
-  try {
-    refreshed = await reupload(copy);
-  } catch (error) {
-    if ((error as { data?: { result?: number } })?.data?.result === proto.MediaRetryNotification.ResultType.NOT_FOUND)
+export async function openChatMedia(message: WAMessage, signal: AbortSignal) {
+  const descriptor = chatMediaContent(message);
+  if (!descriptor) throw new ChatMediaDownloadError('unavailable');
+  const { type, media, mediaKey } = descriptor;
+
+  const source = media.url ? attachmentUrl(media.url) : undefined;
+  let url = source;
+  if (media.directPath) {
+    // rc13 appends directPath to an authority. Resolve only single-slash
+    // paths so the field cannot substitute a host, port or credentials.
+    if (!/^\/(?![\/\\])/.test(media.directPath) || /[\\\u0000-\u0020\u007f]/.test(media.directPath))
       throw new ChatMediaDownloadError('unavailable');
-    throw error;
+    const base = source?.origin ?? `https://${DEF_MEDIA_HOST}`;
+    url = attachmentUrl(new URL(media.directPath, base).href);
   }
-  deadline?.throwIfAborted();
-  return open(refreshed);
+  if (!url) throw new ChatMediaDownloadError('unavailable');
+
+  try {
+    // rc13's re-upload has no timeout or cancellation and keeps listeners
+    // until the phone responds or disconnects. Fetch only the existing CDN
+    // reference, through the patched, abortable Baileys download transport.
+    return await downloadContentFromMessage({ url: url.href, mediaKey }, type, {
+      options: { redirect: 'error', signal },
+    });
+  } catch (error) {
+    const status = (error as { output?: { statusCode?: number } })?.output?.statusCode;
+    if (status === 404 || status === 410) throw new ChatMediaDownloadError('unavailable');
+    throw new ChatMediaDownloadError('retryable');
+  }
 }

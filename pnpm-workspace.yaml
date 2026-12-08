@@ -79,6 +79,7 @@ allowBuilds:
 #   is decoded into creds.nctSalt and, with no tctoken, the message carries
 #   <cstoken> = HMAC-SHA256(salt, recipientLid), like WA Web and whatsmeow.
 patchedDependencies:
+# - media fetch: forward redirect and signal and tear down the HTTP body with the decoder.
   '@whiskeysockets/baileys@7.0.0-rc13': patches/@whiskeysockets__baileys@7.0.0-rc13.patch
   # The fixed decoder exports an ESM default. query-string 7 calls it from CommonJS.
   query-string@7.1.3: patches/query-string@7.1.3.patch

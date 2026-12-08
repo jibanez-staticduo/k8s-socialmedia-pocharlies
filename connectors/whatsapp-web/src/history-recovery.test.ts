@@ -488,7 +488,7 @@ test('history and duplicate replay both queue missing media without publishing a
     internals.downloadAndStoreMedia = async (_msg: WAMessage, id: string, type: string, _caption: string, options: unknown) => {
       downloads.push(id);
       assert.equal(type, 'IMAGE');
-      assert.deepEqual(options, { reupload: false, retainOnly: true });
+      assert.deepEqual(options, { retainOnly: true });
       await new Promise<void>(resolve => { release = resolve; });
     };
     let messages = 0;
