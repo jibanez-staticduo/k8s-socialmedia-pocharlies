@@ -302,25 +302,26 @@ export async function storeRawWAMessage(
 /**
  * The stored WAMessage for a Baileys message id (bare or namespaced), scoped to
  * this connector's account, optionally pinned to one chat (fork path).
- * undefined when unknown or on any DB error.
+ * A list of chat IDs is an already validated scope, used verbatim for lookup
+ * and requiring the persisted provider key to match the requested ID.
  */
 export async function getRawWAMessage(
   messageId: string,
-  chatId?: string,
-  { exactChat = false, reportFailure = false }: { exactChat?: boolean; reportFailure?: boolean } = {}
+  chat?: string | readonly string[]
 ): Promise<WAMessage | undefined> {
   const bare = messageId ? stripAccountKey(messageId) : '';
   if (!bare || tableBackoff.isMissing()) return undefined;
   try {
-    let row = await selectRawWAMessage(bare, chatId, currentPayloadShape(), exactChat);
+    let row = await selectRawWAMessage(bare, chat, currentPayloadShape());
     if (row === 'column') {
       flipPayloadShape();
-      row = await selectRawWAMessage(bare, chatId, currentPayloadShape(), exactChat);
+      row = await selectRawWAMessage(bare, chat, currentPayloadShape());
       if (row === 'column') return undefined;
     }
     tableBackoff.markPresent();
     if (!row?.message_key || !row.message_payload) return undefined;
     const key = deserializeDurableValue(row.message_key) as WAMessageKey;
+    if (typeof chat !== 'string' && chat && key?.id !== bare) return undefined;
     const tsMs = toEpochMs(
       row.message_timestamp_ms !== undefined && row.message_timestamp_ms !== null
         ? row.message_timestamp_ms
@@ -337,7 +338,7 @@ export async function getRawWAMessage(
       tableBackoff.markMissing();
       return undefined;
     }
-    if (reportFailure) throw error;
+    if (typeof chat !== 'string' && chat) throw error;
     console.warn(`durable payload lookup failed for ${bare}: ${describeError(error)}`);
     return undefined;
   }
@@ -366,9 +367,8 @@ function payloadTimestampSelect(shape: PayloadShape): string {
 
 async function selectRawWAMessage(
   bare: string,
-  chatId: string | undefined,
-  shape: PayloadShape,
-  exactChat: boolean
+  chat: string | readonly string[] | undefined,
+  shape: PayloadShape
 ): Promise<
   | 'column'
   | {
@@ -382,9 +382,12 @@ async function selectRawWAMessage(
 > {
   const params: unknown[] = [accountKey(bare), connectorAccount()];
   let where = 'wa_message_id = $1 AND account = $2';
-  if (chatId) {
-    params.push(accountKey(exactChat ? chatId : await canonicalConversationId(storageConversationId(chatId))));
+  if (typeof chat === 'string' && chat) {
+    params.push(accountKey(await canonicalConversationId(storageConversationId(chat))));
     where += ' AND conversation_id = $3';
+  } else if (chat && typeof chat !== 'string') {
+    params.push(chat.map(accountKey));
+    where += ' AND conversation_id = ANY($3::text[])';
   }
   let rows: unknown[];
   try {

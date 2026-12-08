@@ -524,7 +524,7 @@ test('selected recovery uses the scoped durable provider key and declines missin
         : [];
     }
     if (/FROM whatsapp_message_payloads/.test(sql)) {
-      assert.deepEqual(params.slice(0, 3), ['professional:REAL', 'professional', 'professional:123@lid']);
+      assert.deepEqual(params.slice(0, 3), ['professional:REAL', 'professional', ['professional:123@lid']]);
       return payload ? [{ message_key: key, message_payload: payload }] : [];
     }
     return [];
@@ -554,4 +554,115 @@ test('selected recovery uses the scoped durable provider key and declines missin
     assert.equal(attempts, 1);
     assert.equal(history.length + resends.length, 0);
   } finally { db.restore(); }
+});
+
+test('media replay and manual recovery share an unambiguous account-scoped PN/LID pair', async () => {
+  const account = 'professional';
+  const pn = '55512345@c.us';
+  const rawPn = '55512345@s.whatsapp.net';
+  const lid = '123@lid';
+  const otherLid = '456@lid';
+  const legacyChat = `${account}:${pn}`;
+  const canonicalChat = `${account}:${lid}`;
+  const legacyId = 'legacy-row';
+  const descriptor = { imageMessage: { mediaKey: new Uint8Array(32), directPath: '/encrypted' } };
+  const msg = { ...message(descriptor), key: { id: 'REAL', remoteJid: rawPn, fromMe: false } };
+  let key = msg.key;
+  let ambiguous = false;
+  let rowAccount = account;
+  let rowProviderId = `${account}:REAL`;
+  let payloadAccount = account;
+  let payloadChat = canonicalChat;
+  const db = stubPool((sql, params) => {
+    if (/SELECT wa_chat_id FROM conversations/.test(sql)) {
+      return params.includes(account) && params.includes(canonicalChat) ? [{ wa_chat_id: `${account}:${rawPn}` }] : [];
+    }
+    if (/SELECT id FROM conversations/.test(sql) && sql.includes("LIKE '%@lid'")) {
+      assert.equal(params[0], account);
+      if (!(params[1] as string[]).includes(`${account}:${rawPn}`)) return [];
+      return ambiguous ? [{ id: canonicalChat }, { id: `${account}:${otherLid}` }] : [{ id: canonicalChat }];
+    }
+    if (/EXISTS \(SELECT 1 FROM attachments/.test(sql)) {
+      if (params[0] !== rowAccount || params[2] !== rowProviderId || !(params[1] as string[]).includes(legacyChat)) return [];
+      return [{ id: legacyId, conversation_id: legacyChat, message_type: 'IMAGE', has_file: false }];
+    }
+    if (/SELECT message_key, message_payload/.test(sql)) {
+      const chats = Array.isArray(params[2]) ? params[2] : [params[2]];
+      if (params[0] !== `${account}:REAL` || params[1] !== payloadAccount || !chats.includes(payloadChat)) return [];
+      return [{ message_key: key, message_payload: toDurablePayload(descriptor) }];
+    }
+    return [];
+  });
+  const connect = pg.Pool.prototype.connect;
+  (pg.Pool.prototype as any).connect = async () => ({
+    query: async (sql: string) => ({
+      rows: sql.includes('SELECT wa_chat_id') ? [{ wa_chat_id: `${account}:${rawPn}` }] : [],
+    }),
+    release() {},
+  });
+  try {
+    const { client, internals, history, resends } = harness();
+    const writes: string[] = [];
+    const downloads: string[] = [];
+    internals.persistDurablePayload = async (_msg: WAMessage, chat: string) => { writes.push(chat); };
+    internals.ensureConversationAvatarIfMissing = async () => {};
+    internals.ensureParticipantAvatarIfMissing = async () => {};
+    internals.downloadAndStoreMedia = async (item: WAMessage, id: string) => {
+      assert.deepEqual(item.key, key);
+      downloads.push(id);
+      return { fileSize: 1, storageKey: 'example' };
+    };
+    client.on('message', () => assert.fail('attachment recovery must not republish a message'));
+    const replay = async (event = msg) => {
+      const result = await internals.ingestMessage(event, {
+        source: 'baileys_history_sync', publishEvent: false, storeMedia: true,
+      });
+      assert.equal(result.inserted, false);
+      await internals.historyMediaTail;
+    };
+
+    await replay();
+    assert.deepEqual(writes, [lid]);
+    const replayDownloads = downloads.slice();
+    const manualFromPn = await client.recoverChatMedia(legacyChat, 'REAL');
+    assert.deepEqual({ replayDownloads, manualFromPn }, {
+      replayDownloads: [legacyId], manualFromPn: { status: 'available' },
+    });
+    assert.equal((await client.recoverChatMedia(canonicalChat, 'REAL')).status, 'available');
+    key = { ...msg.key, remoteJid: lid };
+    await replay({ ...msg, key });
+    payloadChat = legacyChat;
+    assert.equal((await client.recoverChatMedia(canonicalChat, 'REAL')).status, 'available');
+    payloadChat = canonicalChat;
+    assert.deepEqual(downloads, Array(5).fill(legacyId));
+
+    ambiguous = true;
+    key = { ...msg.key, remoteJid: lid };
+    await replay({ ...msg, key });
+    await assert.rejects(client.recoverChatMedia(canonicalChat, 'REAL'), { status: 404 });
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    ambiguous = false;
+    key = { ...msg.key, remoteJid: otherLid };
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    key = { ...msg.key, id: 'WRONG' };
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    key = msg.key;
+    payloadChat = `${account}:${otherLid}`;
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    payloadChat = canonicalChat;
+    payloadAccount = 'personal';
+    assert.equal((await client.recoverChatMedia(legacyChat, 'REAL')).status, 'unavailable');
+    rowAccount = 'personal';
+    await replay();
+    await assert.rejects(client.recoverChatMedia(legacyChat, 'REAL'), { status: 404 });
+    rowAccount = account;
+    rowProviderId = `${account}:WRONG`;
+    await replay();
+    await assert.rejects(client.recoverChatMedia(legacyChat, 'REAL'), { status: 404 });
+    assert.deepEqual(downloads, Array(5).fill(legacyId));
+    assert.equal(history.length + resends.length, 0);
+  } finally {
+    pg.Pool.prototype.connect = connect;
+    db.restore();
+  }
 });

@@ -107,6 +107,7 @@ import pino from 'pino';
 import {
   accountKey,
   canonicalConversationId,
+  mediaConversationIds,
   stripAccountKey,
   connectorAccount,
   storeMessage,
@@ -3113,10 +3114,10 @@ export class BaileysClient extends EventEmitter {
       // can fill a missing attachment without emitting a duplicate message.
       if (msgId) this.queueHistoryMedia(msg, msgId, waMessage.messageType, waMessage.content || undefined);
       else {
-        const existing = await this.findChatMedia(
-          [accountKey(waMessage.conversationId)],
-          waMessage.waMessageId
-        );
+        const conversationIds = await mediaConversationIds(normalizedChatId);
+        const existing = conversationIds.includes(accountKey(waMessage.conversationId))
+          ? await this.findChatMedia(conversationIds, waMessage.waMessageId)
+          : undefined;
         if (existing && !existing.has_file && existing.message_type === waMessage.messageType)
           this.queueHistoryMedia(msg, existing.id, existing.message_type, existing.content || undefined);
       }
@@ -3535,12 +3536,11 @@ export class BaileysClient extends EventEmitter {
   private async findChatMedia(conversationIds: string[], messageId: string) {
     const { rows } = await getPool().query<{
       id: string;
-      conversation_id: string;
       message_type: string;
       content: string | null;
       has_file: boolean;
     }>(
-      `SELECT m.id, m.conversation_id, m.message_type, m.content,
+      `SELECT m.id, m.message_type, m.content,
               EXISTS (SELECT 1 FROM attachments a WHERE a.message_id=m.id
                 AND COALESCE(NULLIF(a.file_url, ''), NULLIF(to_jsonb(a)->>'storage_key', '')) IS NOT NULL) AS has_file
          FROM messages m
@@ -3577,10 +3577,8 @@ export class BaileysClient extends EventEmitter {
         typeof messageId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(messageId))
       throw new MessageMutationError('Invalid chat or message', 400, 'invalid_request');
     if (!this.ingest) throw new MessageMutationError('Media ingest disabled', 403, 'forbidden');
-    const normalized = this.normalizeJid(bare);
-    const canonical = await canonicalConversationId(normalized);
-    const aliases = [...new Set([bare, normalized, canonical, this.toRawJid(normalized)])];
-    const row = await this.findChatMedia(aliases.map(accountKey), messageId);
+    const conversationIds = await mediaConversationIds(bare);
+    const row = await this.findChatMedia(conversationIds, messageId);
     if (!row) throw new MessageMutationError('Media message not found', 404, 'not_found');
     if (row.has_file) return { status: 'available' };
     if (this.mediaRecoveryInFlight || this.pendingHistoryMedia.has(row.id) ||
@@ -3588,14 +3586,14 @@ export class BaileysClient extends EventEmitter {
       return { status: 'busy' };
     this.mediaRecoveryInFlight = true;
     try {
-      const message = await getRawWAMessage(messageId, stripAccountKey(row.conversation_id), { exactChat: true, reportFailure: true });
+      const message = await getRawWAMessage(messageId, conversationIds);
       const originalChat = message?.key.remoteJid;
       if (!message || !originalChat || !chatMediaDescriptor(message)) return { status: 'unavailable' };
       const original = this.normalizeJid(jidNormalizedUser(originalChat));
       const mediaType = row.message_type === 'PTT' ? 'AUDIO' : row.message_type;
       if (novedadesKind(message.key) || this.convertMessage(message)?.messageType !== mediaType)
         return { status: 'unavailable' };
-      if (!aliases.includes(original) && await canonicalConversationId(original) !== canonical)
+      if (!conversationIds.includes(accountKey(original)))
         return { status: 'unavailable' };
       const media = await this.downloadAndStoreMedia(message, row.id, row.message_type, row.content || undefined, {
         strict: true,
