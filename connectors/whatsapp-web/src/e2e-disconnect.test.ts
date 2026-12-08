@@ -15,6 +15,7 @@
 import './test-env';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Client as MinioClient } from 'minio';
 import pg from 'pg';
 import type { WAMessage } from '@whiskeysockets/baileys';
 import { BaileysClient } from './baileys-client';
@@ -171,6 +172,58 @@ async function waitUntil(
     await new Promise(resolve => setTimeout(resolve, stepMs));
   }
 }
+
+test('a reconnect rejected during PostgreSQL recovery retries until the socket opens', async t => {
+  const { client, handlers } = makeClientWithSock([]);
+  const logs = captureLogger(client);
+  const sock = makeSock([]);
+  const recoveryError = Object.assign(
+    new Error('the database system is not yet accepting connections'),
+    { code: '57P03' }
+  );
+  t.mock.method(MinioClient.prototype, 'bucketExists', async () => true);
+  const database = t.mock.method(pg.Pool.prototype, 'query', async () => {
+    throw recoveryError;
+  });
+  const connect = client.connect.bind(client);
+  let attempts = 0;
+  t.mock.method(client, 'connect', async () => {
+    attempts += 1;
+    if (attempts <= 2) return connect();
+    priv(client).sock = sock.sock;
+    priv(client).bindSocketEvents(async () => {});
+  });
+  // Avoid running ingest queries when the fake socket opens.
+  t.mock.method(priv(client), 'resyncChatState', async () => {});
+  t.mock.method(priv(client), 'syncArchiveSnapshot', async () => {});
+  t.mock.method(priv(client), 'subscribePresenceForActiveChats', async () => {});
+  t.mock.method(priv(client), 'backfillReconnectWindow', async () => {});
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+
+  try {
+    handlers['connection.update']({ connection: 'close' });
+    await advance(5_000);
+    assert.equal(attempts, 1);
+    await advance(10_000);
+    assert.equal(attempts, 2);
+    assert.equal(database.mock.callCount(), 2);
+    await advance(15_000);
+    assert.equal(attempts, 3);
+
+    sock.handlers['connection.update']({ connection: 'open' });
+    assert.equal(client.isConnected(), true);
+    assert.equal(client.getStatus().reconnectAttempts, 0);
+    assert.equal(priv(client).reconnectTimer, null);
+    assert.ok(logs.some(line => line.includes('57P03')));
+  } finally {
+    await client.disconnect();
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 1. Full cycle: drop → missed message → reconnect → bounded backfill ingests it
