@@ -306,15 +306,16 @@ export async function storeRawWAMessage(
  */
 export async function getRawWAMessage(
   messageId: string,
-  chatId?: string
+  chatId?: string,
+  { exactChat = false, reportFailure = false }: { exactChat?: boolean; reportFailure?: boolean } = {}
 ): Promise<WAMessage | undefined> {
   const bare = messageId ? stripAccountKey(messageId) : '';
   if (!bare || tableBackoff.isMissing()) return undefined;
   try {
-    let row = await selectRawWAMessage(bare, chatId, currentPayloadShape());
+    let row = await selectRawWAMessage(bare, chatId, currentPayloadShape(), exactChat);
     if (row === 'column') {
       flipPayloadShape();
-      row = await selectRawWAMessage(bare, chatId, currentPayloadShape());
+      row = await selectRawWAMessage(bare, chatId, currentPayloadShape(), exactChat);
       if (row === 'column') return undefined;
     }
     tableBackoff.markPresent();
@@ -336,6 +337,7 @@ export async function getRawWAMessage(
       tableBackoff.markMissing();
       return undefined;
     }
+    if (reportFailure) throw error;
     console.warn(`durable payload lookup failed for ${bare}: ${describeError(error)}`);
     return undefined;
   }
@@ -365,7 +367,8 @@ function payloadTimestampSelect(shape: PayloadShape): string {
 async function selectRawWAMessage(
   bare: string,
   chatId: string | undefined,
-  shape: PayloadShape
+  shape: PayloadShape,
+  exactChat: boolean
 ): Promise<
   | 'column'
   | {
@@ -380,7 +383,7 @@ async function selectRawWAMessage(
   const params: unknown[] = [accountKey(bare), connectorAccount()];
   let where = 'wa_message_id = $1 AND account = $2';
   if (chatId) {
-    params.push(accountKey(await canonicalConversationId(storageConversationId(chatId))));
+    params.push(accountKey(exactChat ? chatId : await canonicalConversationId(storageConversationId(chatId))));
     where += ' AND conversation_id = $3';
   }
   let rows: unknown[];

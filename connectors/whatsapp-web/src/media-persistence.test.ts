@@ -50,3 +50,44 @@ for (const hintFails of [false, true]) {
     }
   });
 }
+
+test('Baileys Boom 410 re-requests only the original media and preserves provider outcomes', async () => {
+  const { openChatMedia } = await import('./chat-media');
+  const { proto } = await import('@whiskeysockets/baileys');
+  const { createServer } = await import('node:http');
+  let status = 410;
+  let fetches = 0;
+  const server = createServer((_req, res) => {
+    fetches++;
+    res.writeHead(status).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address() as { port: number };
+    const original = {
+      key: { id: 'EXAMPLE', remoteJid: '123@g.us', participant: '987@lid', fromMe: false },
+      message: { imageMessage: { mediaKey: new Uint8Array(32), url: `http://127.0.0.1:${address.port}/original` } },
+    };
+    let retries = 0;
+    await assert.rejects(openChatMedia(original, async copy => {
+      retries++;
+      assert.deepEqual(copy.key, original.key);
+      copy.message!.imageMessage!.url = `http://127.0.0.1:${address.port}/refreshed`;
+      status = 403;
+      return copy;
+    }), error => (error as { output?: { statusCode?: number } }).output?.statusCode === 403);
+    assert.equal(retries, 1);
+    assert.equal(fetches, 2);
+    assert.match(original.message.imageMessage.url, /original$/);
+    status = 404;
+    await assert.rejects(openChatMedia(original, async () => {
+      throw { data: { result: proto.MediaRetryNotification.ResultType.NOT_FOUND } };
+    }), { status: 'unavailable' });
+    status = 429;
+    await assert.rejects(openChatMedia(original, async () => {
+      assert.fail('rate limiting must not send a retry request');
+    }), error => (error as { output?: { statusCode?: number } }).output?.statusCode === 429);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

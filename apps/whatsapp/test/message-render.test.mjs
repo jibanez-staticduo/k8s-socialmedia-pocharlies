@@ -346,7 +346,8 @@ test('quoted media and empty media bubbles use a type icon and honest label', ()
     assert.equal(quote.querySelector('.message-kind-icon').attributes.get('aria-hidden'), 'true', type);
 
     const empty = renderMessage({ id: `empty-${type}`, type, text: '' }, { document: fakeDocument });
-    assert.equal(empty.querySelector('.message-kind-label').textContent, label, type);
+    const emptyLabel = ['POLL', 'LOCATION'].includes(type) ? label : `${label} no disponible`;
+    assert.equal(empty.querySelector('.message-kind-label').textContent, emptyLabel, type);
     assert.equal(empty.querySelector('.message-kind-icon').tagName, 'SVG', type);
   }
 });
@@ -774,4 +775,24 @@ test('duration badge and Spanish pending label (UX #63)', async () => {
   assert.match(server, /videoMessage'->'jpegThumbnail/);
   assert.match(server, /message_type IN \('IMAGE','VIDEO'\)/);
   assert.match(server, /posterUrl/);
+});
+
+
+test('a caption or preview does not hide a missing full file or claim it was downloaded', () => {
+  const recovered = [];
+  const options = { document: fakeDocument, onRecoverMedia: id => recovered.push(id) };
+  const message = {
+    id: 'preview', type: 'IMAGE', text: 'Una foto',
+    attachments: [{ id: 'thumb', type: 'IMAGE', mimeType: 'image/jpeg', url: '/api/media/thumb/example', previewOnly: true }]
+  };
+  const incomplete = renderMessage(message, options);
+  assert.match(treeText(incomplete), /Una foto.*Solo vista previa.*Recuperar archivo/);
+  incomplete.querySelector('.text-button').onclick();
+  assert.deepEqual(recovered, ['preview']);
+  const unavailable = renderMessage({ ...message, mediaRecovery: 'unavailable' }, options);
+  assert.match(treeText(unavailable), /El archivo no está disponible/);
+  assert.equal(unavailable.querySelector('.text-button'), null);
+  const complete = renderMessage({ ...message, attachments: [{ ...message.attachments[0], previewOnly: false }] }, options);
+  assert.equal(complete.querySelector('.message-media-recovery-note'), null);
+  assert.equal(complete.querySelector('.text-button'), null);
 });

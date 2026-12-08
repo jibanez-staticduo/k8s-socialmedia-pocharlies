@@ -185,7 +185,7 @@ test('placeholder-to-media replay projects once, with one attachment download an
     if (/SELECT m.wa_message_id, m.conversation_id/.test(sql)) return complete ? [] : [missing('LOCAL')];
     if (/SELECT message_key, message_payload/.test(sql)) return [{
       message_key: { id: 'LOCAL', remoteJid: chat, fromMe: false, participant: '789@lid' },
-      message_payload: { imageMessage: { mimetype: 'image/jpeg' } },
+      message_payload: { imageMessage: { mimetype: 'image/jpeg', mediaKey: Buffer.alloc(32).toString('base64'), directPath: '/encrypted' } },
       message_timestamp_ms: String(timestamp),
     }];
     if (/INSERT INTO messages/.test(sql)) {

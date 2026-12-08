@@ -3063,6 +3063,21 @@ export function createRouter(
     }
   );
 
+  router.post('/messages/media/recover', auth, (req: AuthenticatedRequest, res: Response): void => {
+    void (async () => {
+      const { chatId, messageId } = req.body || {};
+      if (typeof chatId !== 'string' || typeof messageId !== 'string') {
+        res.status(400).json({ error: 'chatId and messageId required' });
+        return;
+      }
+      try {
+        res.json(await client.recoverChatMedia(chatId, messageId));
+      } catch (error) {
+        mutationErrorResponse(res, error, 'recover media');
+      }
+    })();
+  });
+
   // Download media from a message
   router.get(
     '/messages/media/:chatId/:msgId',

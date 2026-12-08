@@ -1,10 +1,12 @@
 const structured = new Set(['POLL', 'EVENT', 'LOCATION', 'CONTACT']);
 const capturedBusiness = new Set(['TEMPLATEMESSAGE', 'BUTTONSMESSAGE', 'TEMPLATEBUTTONREPLYMESSAGE', 'BUTTONSRESPONSEMESSAGE', 'LISTMESSAGE', 'LISTRESPONSEMESSAGE', 'INTERACTIVEMESSAGE', 'INTERACTIVERESPONSEMESSAGE']);
+const media = new Set(['IMAGE', 'VIDEO', 'AUDIO', 'PTT', 'DOCUMENT', 'STICKER']);
+export const isMediaMessage = message => media.has(message?.type);
 export const HISTORY_RECOVERY_WAIT_MS = 30000;
 
 export function needsMessageRecovery(messages) {
   if (!messages.length) return true;
-  return messages.some(message => !message.isDeleted && !structured.has(message.type) && !capturedBusiness.has(message.type)
+  return messages.some(message => !message.isDeleted && !isMediaMessage(message) && !structured.has(message.type) && !capturedBusiness.has(message.type)
     && !String(message.text || '').trim() && !message.attachments?.length);
 }
 

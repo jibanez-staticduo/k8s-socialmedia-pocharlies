@@ -1016,3 +1016,33 @@ test('GET /api/chats/archived usa la misma proyección que el listado (#271)', a
   assert.equal('_sortTimestamp' in body.chats[0], false, 'el cursor interno no sale a la vista');
   assert.equal('avatar_url' in body.chats[0], false, 'la URL cruda del proveedor no sale a la vista');
 });
+
+test('media recovery signs only the selected account and chat message and returns a safe status', async t => {
+  const chat = '123@g.us';
+  const id = '11111111-1111-4111-8111-111111111111';
+  const calls = [];
+  const db = { query: async (sql, args) => {
+    if (/FROM conversations c/.test(sql))
+      return { rows: args[0] === 'personal' && args[1] === chat ? [{ id: chat, wa_chat_id: chat, is_group: true }] : [] };
+    if (/SELECT m.id, m.wa_message_id, m.conversation_id/.test(sql)) {
+      assert.deepEqual(args, ['personal', [chat], id]);
+      return { rows: [{ id, conversation_id: chat, wa_message_id: 'PROVIDER', message_type: 'IMAGE' }] };
+    }
+    return { rows: [] };
+  } };
+  const { request } = await fixture(t, { db, env: { APP_ENABLE_SENDING: 'false' }, fetchImpl: async (url, options) => {
+    calls.push(url);
+    assert.deepEqual(JSON.parse(options.body), { chatId: chat, messageId: 'PROVIDER' });
+    assert.ok(options.headers['x-connector-signature']);
+    return Response.json({ status: 'unavailable', extra: 'private upstream detail' });
+  } });
+  const path = '/api/messages/media/recover';
+  const body = { account: 'personal', chat, messageId: id };
+  assert.equal((await request(path, body, { authorization: '' })).status, 401);
+  assert.equal((await request(path, { ...body, account: 'other' })).status, 404);
+  assert.equal((await request(path, { ...body, chat: '456@g.us' })).status, 404);
+  const response = await request(path, body);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: 'unavailable' });
+  assert.deepEqual(calls, ['http://connector/api/v1/messages/media/recover']);
+});

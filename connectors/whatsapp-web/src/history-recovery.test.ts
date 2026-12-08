@@ -467,3 +467,91 @@ test('history recovery HTTP requires authentication and a chat, and returns the 
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+test('history and duplicate replay both queue missing media without publishing a duplicate', async () => {
+  let inserted = true;
+  const db = stubPool((sql, params) => {
+    if (/INSERT INTO messages/.test(sql)) return inserted ? [{ id: 'saved-id' }] : [];
+    if (/EXISTS \(SELECT 1 FROM attachments/.test(sql)) {
+      assert.deepEqual(params.slice(0, 3), ['professional', ['professional:123@lid'], 'professional:REAL']);
+      return [{ id: 'saved-id', message_type: 'IMAGE', has_file: false }];
+    }
+    return [];
+  });
+  try {
+    const { client, internals } = harness();
+    internals.persistDurablePayload = async () => true;
+    internals.ensureConversationAvatarIfMissing = async () => {};
+    internals.ensureParticipantAvatarIfMissing = async () => {};
+    const downloads: string[] = [];
+    let release!: () => void;
+    internals.downloadAndStoreMedia = async (_msg: WAMessage, id: string, type: string, _caption: string, options: unknown) => {
+      downloads.push(id);
+      assert.equal(type, 'IMAGE');
+      assert.deepEqual(options, { reupload: false, retainOnly: true });
+      await new Promise<void>(resolve => { release = resolve; });
+    };
+    let messages = 0;
+    client.on('message', () => messages++);
+    const media = message({ imageMessage: { mediaKey: new Uint8Array(32), directPath: '/encrypted' } });
+    const options = { source: 'baileys_history_sync', publishEvent: false, storeMedia: true };
+    assert.equal((await internals.ingestMessage(media, options)).inserted, true);
+    inserted = false;
+    assert.equal((await internals.ingestMessage(media, options)).inserted, false);
+    assert.deepEqual(downloads, ['saved-id'], 'an in-flight attempt is shared');
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    await internals.ingestMessage(media, options);
+    assert.deepEqual(downloads, ['saved-id', 'saved-id'], 'later duplicate can fill an attachment');
+    release();
+    assert.equal(messages, 0);
+  } finally { db.restore(); }
+});
+
+test('selected recovery uses the scoped durable provider key and declines missing, foreign, or partial payloads', async () => {
+  const descriptor = { imageMessage: { mediaKey: new Uint8Array(32), url: 'https://cdn.invalid/file' } };
+  let key = { id: 'REAL', remoteJid: '123@lid', fromMe: false, participant: '987@lid' };
+  let payload = toDurablePayload(descriptor);
+  let attached = false;
+  const db = stubPool((sql, params) => {
+    if (/EXISTS \(SELECT 1 FROM attachments/.test(sql)) {
+      assert.match(sql, /m.account=\$1.*m.platform='whatsapp'.*m.conversation_id=ANY/s);
+      assert.match(sql, /deleted_for_me/);
+      assert.equal(params[0], 'professional');
+      assert.equal(params[2], 'professional:REAL');
+      return (params[1] as string[]).includes('professional:123@lid')
+        ? [{ id: 'media-row', conversation_id: 'professional:123@lid', message_type: 'IMAGE', has_file: attached }]
+        : [];
+    }
+    if (/FROM whatsapp_message_payloads/.test(sql)) {
+      assert.deepEqual(params.slice(0, 3), ['professional:REAL', 'professional', 'professional:123@lid']);
+      return payload ? [{ message_key: key, message_payload: payload }] : [];
+    }
+    return [];
+  });
+  try {
+    const { client, internals, history, resends } = harness();
+    let attempts = 0;
+    internals.downloadAndStoreMedia = async (item: WAMessage, id: string) => {
+      assert.equal(id, 'media-row');
+      assert.deepEqual(item.key, key);
+      assert.equal(item.message?.imageMessage?.mediaKey?.length, 32);
+      attempts++;
+      return { fileSize: 1, storageKey: 'example' };
+    };
+    await assert.rejects(client.recoverChatMedia('456@lid', 'REAL'), { status: 404 });
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'available');
+    attached = true;
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'available');
+    attached = false;
+    key = { ...key, remoteJid: '456@lid' };
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'unavailable');
+    key = { ...key, remoteJid: '123@lid' };
+    payload = toDurablePayload({ imageMessage: { jpegThumbnail: new Uint8Array([0xff, 0xd8]) } });
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'unavailable');
+    payload = null;
+    assert.equal((await client.recoverChatMedia('123@lid', 'REAL')).status, 'unavailable');
+    assert.equal(attempts, 1);
+    assert.equal(history.length + resends.length, 0);
+  } finally { db.restore(); }
+});

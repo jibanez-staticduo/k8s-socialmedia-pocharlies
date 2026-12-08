@@ -126,7 +126,7 @@ function makeClient(): {
 function waMessage(overrides: Record<string, any> = {}): WAMessage {
   return {
     key: { remoteJid: '2222@lid', id: 'M1', fromMe: true },
-    message: { imageMessage: { caption: 'foto', mimetype: 'image/png' } },
+    message: { imageMessage: { caption: 'foto', mimetype: 'image/png', mediaKey: new Uint8Array(32), directPath: '/encrypted' } },
     messageTimestamp: Math.floor(Date.now() / 1000),
     ...overrides,
   } as unknown as WAMessage;
@@ -313,10 +313,11 @@ test('conversation upserts use provider time for live and historical chat messag
   }
 });
 
-test('our own media send (append upsert) is stored like live media; history and old appends are not', async () => {
+test('recent appends and history sync save media, while old history and appends remain on demand', async () => {
   const { calls, restore } = stubPool(route);
   try {
-    const { handlers, media } = makeClient();
+    const { client, handlers, media } = makeClient();
+    priv(client).historySyncOnLogin = true;
     await handlers['messages.upsert']({ type: 'append', messages: [waMessage()] });
     assert.deepEqual(media, [{ id: 'M1', type: 'IMAGE' }]);
     assert.ok(calls.some(c => isMessageInsert(c.sql)));
@@ -335,10 +336,15 @@ test('our own media send (append upsert) is stored like live media; history and 
 
     await handlers['messaging-history.set']({
       chats: [],
-      messages: [waMessage({ key: { remoteJid: '2222@lid', id: 'H1', fromMe: true } })],
+      contacts: [],
+      messages: [
+        waMessage({ key: { remoteJid: '2222@lid', id: 'H1', fromMe: true }, messageTimestamp: Math.floor(Date.now() / 1000) - 48 * 3600 }),
+        waMessage({ key: { remoteJid: '2222@lid', id: 'H2', fromMe: true }, messageTimestamp: Math.floor(Date.now() / 1000) - 5 * 86400 }),
+      ],
       isLatest: false,
     });
-    assert.deepEqual(media, [], 'history sync never downloads');
+    assert.deepEqual(media, [{ id: 'H1', type: 'IMAGE' }], 'only recent history sync media');
+    media.length = 0;
 
     await handlers['messages.upsert']({
       type: 'notify',
