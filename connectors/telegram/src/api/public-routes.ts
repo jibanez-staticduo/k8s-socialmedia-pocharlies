@@ -38,7 +38,7 @@ export function createPublicRouter(
     }
   });
 
-  // CONTRACT: http.telegram-connector.public-messages.v1 — GET /api/public/messages/:chatId?limit=&before=&after=&topicId=, HMAC over "<ts>:{}", 200 {messages}
+  // CONTRACT: http.telegram-connector.public-messages.v1 — GET /api/public/messages/:chatId?limit=&before=&after=&topicId=, HMAC over "<ts>:{}", 200 {messages, topicId?}
   router.get('/messages/:chatId', async (req: Request, res: Response) => {
     try {
       if (!client.isClientConnected()) {
@@ -54,7 +54,7 @@ export function createPublicRouter(
       const topicId = typeof topic === 'string' && /^\d+$/.test(topic)
         ? positiveId(topic)
         : undefined;
-      if (topic !== undefined && topicId === undefined) {
+      if (topic !== undefined && (topicId === undefined || topicId > 0x7fffffff)) {
         res.status(400).json({ error: 'topicId must be a positive integer' });
         return;
       }
@@ -65,7 +65,7 @@ export function createPublicRouter(
         positiveId(req.query.after),
         topicId
       );
-      res.json({ messages });
+      res.json({ messages, ...(topicId === undefined ? {} : { topicId }) });
     } catch (e) {
       res.status(500).json({ error: String(e) });
     }
