@@ -1751,10 +1751,12 @@ export class MCPServer {
         const query = new URLSearchParams({ limit: String(args.limit || 50) });
         if (args.before !== undefined) query.set('before', String(args.before));
         if (args.after !== undefined) query.set('after', String(args.after));
+        const { chatId, topicId } = this.telegramTopicTarget(conversationTarget);
+        if (topicId !== undefined) query.set('topicId', String(topicId));
         return this.jsonResponse(
           await this.providerGet(
             this.tgUrl(accountIdValue),
-            `/api/public/messages/${encodeURIComponent(conversationTarget)}?${query}`
+            `/api/public/messages/${encodeURIComponent(chatId)}?${query}`
           )
         );
       }

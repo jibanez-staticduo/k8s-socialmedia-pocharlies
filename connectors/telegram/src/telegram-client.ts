@@ -6,15 +6,16 @@ import {
   MemoryPeersRepository,
   MemoryRefMessagesRepository,
   InputMedia,
+  Long,
   Message,
   Peer,
+  PeersIndex,
   Chat,
   MtArgumentError,
   MtUnsupportedError,
   MtTimeoutError,
   tl,
 } from '@mtcute/node';
-import type { Long } from '@mtcute/node';
 import type { ITelegramStorageProvider } from '@mtcute/node';
 import type { CommonSendParams } from '@mtcute/node/methods.js';
 import {
@@ -746,7 +747,7 @@ export class TelegramClientWrapper extends EventEmitter {
   }
 
   /**
-   * Get message history for a chat.
+   * Get message history for a chat or a forum topic.
    *
    * `offsetId` pages backwards (messages with id < offsetId, newest first);
    * `afterId` pages forwards (id > afterId, oldest first) and wins when both
@@ -759,7 +760,8 @@ export class TelegramClientWrapper extends EventEmitter {
     chatId: string,
     limit: number = 100,
     offsetId?: number,
-    afterId?: number
+    afterId?: number,
+    topicId?: number
   ): Promise<TelegramMessage[]> {
     if (!this.connected) throw new Error('Not connected to Telegram');
     const forward = afterId !== undefined && afterId > 0;
@@ -783,11 +785,14 @@ export class TelegramClientWrapper extends EventEmitter {
       );
       const target = toMtcutePeer(chatId);
       const readHistory = async (peer: typeof target | tl.TypeInputPeer): Promise<void> => {
-        for await (const m of client.iterHistory(peer, params)) {
+        const history = topicId === undefined
+          ? client.iterHistory(peer, params)
+          : this.iterTopicHistory(client, peer, topicId, params);
+        for await (const m of history) {
           if (forward && m.id <= (afterId ?? 0)) continue;
           if (!forward && offsetId && m.id >= offsetId) continue;
           const p = await this.parseMessage(m);
-          if (p) out.push(p);
+          if (p) out.push(topicId === undefined ? p : { ...p, topicId: String(topicId) });
           if (out.length === limit) break;
         }
       };
@@ -805,6 +810,42 @@ export class TelegramClientWrapper extends EventEmitter {
       }
     }, mediaDeadlineMs());
     return out;
+  }
+
+  private async *iterTopicHistory(
+    client: TelegramClient,
+    target: Parameters<TelegramClient['resolvePeer']>[0],
+    topicId: number,
+    params: { limit: number; offset?: { id: number; date: number }; reverse?: boolean }
+  ): AsyncGenerator<Message> {
+    const peer = await client.resolvePeer(target);
+    let remaining = params.limit;
+    let offsetId = params.offset?.id ?? 0;
+    while (remaining > 0) {
+      const limit = Math.min(100, remaining);
+      const page = await client.call({
+        _: 'messages.getReplies',
+        peer,
+        msgId: topicId,
+        offsetId,
+        offsetDate: 0,
+        addOffset: params.reverse ? -limit : 0,
+        limit,
+        maxId: 0,
+        minId: 0,
+        hash: Long.ZERO,
+      });
+      if (page._ === 'messages.messagesNotModified' || page.messages.length === 0) return;
+      const peers = PeersIndex.from(page);
+      const messages = params.reverse ? page.messages.slice().reverse() : page.messages;
+      for (const raw of messages) {
+        if (raw._ !== 'messageEmpty') yield new Message(raw, peers);
+      }
+      remaining -= messages.length;
+      const next = messages[messages.length - 1].id + (params.reverse ? 1 : 0);
+      if (params.reverse ? next <= offsetId : offsetId > 0 && next >= offsetId) return;
+      offsetId = next;
+    }
   }
 
   async getMessage(chatId: string, messageId: number): Promise<TelegramMessage | null> {
