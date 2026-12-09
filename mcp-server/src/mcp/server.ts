@@ -1746,17 +1746,30 @@ export class MCPServer {
     }
     if (channelName === 'telegram') {
       if (source === 'provider') {
-        // INFRA-1008: before/after travel in the query (unsigned, like limit);
-        // the connector pages past the 100-per-call cap of messages.getHistory.
+        const reference = stripAccount(conversationTarget);
+        if (
+          reference.id !== conversationTarget &&
+          reference.account !== normalizeAccount(accountIdValue)
+        ) {
+          throw this.canonicalError('invalid_request', 'Telegram target belongs to another account');
+        }
+        // The connector handles pagination for chat and topic history.
         const query = new URLSearchParams({ limit: String(args.limit || 50) });
         if (args.before !== undefined) query.set('before', String(args.before));
         if (args.after !== undefined) query.set('after', String(args.after));
-        return this.jsonResponse(
-          await this.providerGet(
-            this.tgUrl(accountIdValue),
-            `/api/public/messages/${encodeURIComponent(conversationTarget)}?${query}`
-          )
+        const { chatId, topicId } = this.telegramTopicTarget(conversationTarget);
+        if (topicId !== undefined) query.set('topicId', String(topicId));
+        const data = await this.providerGet(
+          this.tgUrl(accountIdValue),
+          `/api/public/messages/${encodeURIComponent(chatId)}?${query}`
         );
+        if (topicId !== undefined && data?.topicId !== topicId) {
+          throw this.canonicalError(
+            'provider_error',
+            'Telegram connector did not confirm the requested topic'
+          );
+        }
+        return this.jsonResponse(data);
       }
       return this.handleTelegramGetMessages({
         chatId: conversationTarget,

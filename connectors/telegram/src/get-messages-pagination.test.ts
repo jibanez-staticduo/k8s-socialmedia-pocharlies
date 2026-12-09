@@ -73,3 +73,46 @@ test('with both cursors, after wins: forwards page, reverse', async () => {
   await wrapper.getMessages('-1004409526898', 10, 20200, 100);
   assert.deepEqual(seen, [{ limit: 11, offset: { id: 100, date: 0 }, reverse: true }]);
 });
+
+test('forum history requests only the selected thread and paginates at 100 replies', async () => {
+  const requests: Record<string, unknown>[] = [];
+  const client = {
+    withParams: () => client,
+    resolvePeer: async () => ({ _: 'inputPeerSelf' as const }),
+    call: async (request: Record<string, unknown>) => {
+      requests.push(request);
+      const start = Number(request.offsetId || 201);
+      return {
+        _: 'messages.messages',
+        messages: Array.from({ length: Number(request.limit) }, (_, index) => ({
+          _: 'message',
+          id: start - index - 1 + Math.abs(Number(request.addOffset)),
+        })),
+      };
+    },
+  };
+  const wrapper = Object.assign(Object.create(TelegramClientWrapper.prototype), {
+    client,
+    connected: true,
+    parseMessage: async (m: { id: number }) => ({ telegramMessageId: String(m.id) }),
+  }) as TelegramClientWrapper;
+
+  const recent = await wrapper.getMessages('-1001234567890', 102, undefined, undefined, 77);
+  assert.equal(recent.length, 102);
+  assert.equal(recent[0].telegramMessageId, '200');
+  assert.equal(recent[101].telegramMessageId, '99');
+  assert.ok(recent.every(message => message.topicId === '77'));
+  const before = await wrapper.getMessages('-1001234567890', 2, 99, undefined, 77);
+  assert.deepEqual(before.map(message => message.telegramMessageId), ['98', '97']);
+  const after = await wrapper.getMessages('-1001234567890', 2, undefined, 98, 77);
+  assert.deepEqual(after.map(message => message.telegramMessageId), ['99', '100']);
+  assert.deepEqual(
+    requests.map(({ _, msgId, offsetId, limit, addOffset }) => [_, msgId, offsetId, limit, addOffset]),
+    [
+      ['messages.getReplies', 77, 0, 100, 0],
+      ['messages.getReplies', 77, 101, 2, 0],
+      ['messages.getReplies', 77, 99, 2, 0],
+      ['messages.getReplies', 77, 98, 3, -3],
+    ]
+  );
+});

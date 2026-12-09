@@ -40,5 +40,5 @@ RUN rm -rf /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/p
 
 EXPOSE 3002
 
-# = `pnpm dev` of connectors/telegram, without pnpm.
-CMD ["tsx", "watch", "src/main.ts"]
+# Let Docker restart the service if the application process exits.
+CMD ["tsx", "src/main.ts"]

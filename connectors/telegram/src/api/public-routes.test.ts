@@ -45,8 +45,8 @@ async function serve(options: { log?: (line: string) => void; now?: () => number
       calls.push('dialogs');
       return [{ id: '1', name: 'A', type: 'private', unreadCount: 0 }];
     },
-    getMessages: async (chatId: string, limit: number, before?: number, after?: number) => {
-      calls.push(`messages:${chatId}:${limit}${before ? `:before=${before}` : ''}${after ? `:after=${after}` : ''}`);
+    getMessages: async (chatId: string, limit: number, before?: number, after?: number, topicId?: number) => {
+      calls.push(`messages:${chatId}:${limit}${before ? `:before=${before}` : ''}${after ? `:after=${after}` : ''}${topicId ? `:topicId=${topicId}` : ''}`);
       return [{ telegramMessageId: 1 }];
     },
     sendMessage: async (chatId: string, text: string, topicId?: number) => {
@@ -128,6 +128,19 @@ test('INFRA-1008: before/after viajan en la query (sin firmar) y llegan al clien
     `messages:${CHAT}:20:after=100`,
     `messages:${CHAT}:50`,
   ]);
+});
+
+test('signed forum reads pass the topic to the client and reject invalid topics', async () => {
+  const { base, calls } = await serve();
+  const list = (query: string) =>
+    request(base, ['GET', `/api/public/messages/${CHAT}?${query}`], signed());
+  const result = await list('limit=5&before=100&topicId=77');
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { topicId: 77, messages: [{ telegramMessageId: 1 }] });
+  for (const invalid of ['topicId=0', 'topicId=1abc', 'topicId=77&topicId=88', 'topicId=2147483648']) {
+    assert.equal((await list(invalid)).status, 400);
+  }
+  assert.deepEqual(calls, [`messages:${CHAT}:5:before=100:topicId=77`]);
 });
 
 test('POST /send/:chatId firmado sobre su cuerpo → 200 y llega tal cual; con topicId también', async () => {

@@ -1127,6 +1127,63 @@ describe('Socialmedia canonical v2 acceptance gaps', () => {
     });
   });
 
+  describe('Telegram provider message history', () => {
+    test.each([
+      ['-1001234567890', 'limit=5&before=100'],
+      ['tg_-1001234567890_77', 'limit=5&before=100&topicId=77'],
+    ])('routes %s to the provider with a separate topic parameter when set', async (target, query) => {
+      const server = createServer();
+      server.providerGet = jest.fn(async () => ({
+        messages: [{ telegramMessageId: '99' }],
+        ...(query.includes('topicId=') ? { topicId: 77 } : {}),
+      }));
+      const result = await server.executeCanonicalTool(definition('social_list_messages'), {
+        channel: 'telegram',
+        accountId: 'personal',
+        target,
+        before: 100,
+        limit: 5,
+        readSource: 'provider',
+      });
+      expect(server.providerGet).toHaveBeenCalledWith(
+        expect.any(String),
+        `/api/public/messages/-1001234567890?${query}`
+      );
+      expect(result.structuredContent).toMatchObject({
+        ok: true,
+        data: { messages: [{ telegramMessageId: '99' }] },
+        meta: { source: { kind: 'providerQuery' } },
+      });
+      expect(server.dbClient.query).not.toHaveBeenCalled();
+    });
+
+    test('rejects whole-chat history from an older connector that ignored the topic', async () => {
+      const server = createServer();
+      server.providerGet = jest.fn(async () => ({ messages: [{ telegramMessageId: '99' }] }));
+      const result = await server.executeCanonicalTool(definition('social_list_messages'), {
+        channel: 'telegram',
+        accountId: 'personal',
+        target: 'tg_-1001234567890_77',
+        readSource: 'provider',
+      });
+      expectStructuredError(result, 'provider_error');
+      expect(server.dbClient.query).not.toHaveBeenCalled();
+    });
+
+    test('rejects a topic explicitly namespaced to a different account', async () => {
+      const server = createServer();
+      server.providerGet = jest.fn();
+      const result = await server.executeCanonicalTool(definition('social_list_messages'), {
+        channel: 'telegram',
+        accountId: 'personal',
+        target: 'professional:tg_-1001234567890_77',
+        readSource: 'provider',
+      });
+      expectStructuredError(result, 'invalid_request');
+      expect(server.providerGet).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Instagram message read sources', () => {
     test.each([undefined, 'index'])('reads the scoped index when readSource is %s', async readSource => {
       const server = createServer();
