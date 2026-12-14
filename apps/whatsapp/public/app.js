@@ -551,7 +551,7 @@ function renderChatsTail(chats, {numeric, digits, filter}) {
   }
   // UX #39.2: cada filtro vacío enseña qué le falta y dónde se marca (la oficial).
   const emptyFilters = {favorites: 'Aún no has destacado ningún chat. Toca «⌄» en cualquier chat y elige «Destacar chat».', unread: 'No tienes chats sin leer.', groups: 'Todavía no compartes ningún grupo.'};
-  $('chat-status').textContent = !state.chats.length ? (filter === 'archived' ? 'No hay chats archivados.' : 'Todavía no hay chats sincronizados para esta cuenta.') : !chats.length ? (emptyFilters[filter] || 'No hay conversaciones que coincidan.') : '';
+  $('chat-status').textContent = state.chatSearch ? '' : !state.chats.length ? (filter === 'archived' ? 'No hay chats archivados.' : 'Todavía no hay chats sincronizados para esta cuenta.') : !chats.length ? (emptyFilters[filter] || 'No hay conversaciones que coincidan.') : '';
 }
 const chatLoads = new Map();
 let chatCache = new Map();

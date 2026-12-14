@@ -138,10 +138,8 @@ pn_alias AS MATERIALIZED (
    AND regexp_replace(pn.id, '@c\\.us$', '@s.whatsapp.net') = lp.phone
   GROUP BY lp.phone
 )
--- El nombre NO se resuelve aquí: los laterals de nombre (saved_contact, inbound)
--- corrían por las ~1000 filas candidatas y en frío pasaban de los 10 s del
--- statement_timeout (medido 20-10: 126 s sin caché). El interior solo deja las
--- columnas crudas; chatListDecorated() aplica los laterals sobre la página.
+-- El listado recorta la página antes de resolver los nombres. La búsqueda
+-- los resuelve antes de paginar y usa solo los entrantes recientes como fallback.
 SELECT c.id,
        c.wa_chat_id AS "waChatId",
        c.name AS raw_name,
@@ -212,75 +210,36 @@ WHERE c.account = $1
   )`;
 
 
-/**
- * Resuelve el nombre sobre la página ya recortada. Los laterals de nombre
- * (contacto guardado, entrante) corrían por las ~1000 filas candidatas y en
- * frío pasaban de los 10 s del statement_timeout (medido 20-10: 126 s sin
- * caché de personal); sobre la página de 100 cuestan centésimas.
- */
-export function chatListDecorated(inner) {
+// PostgreSQL NFD folds precomposed and decomposed accents identically without
+// adding an extension to either deployment schema.
+function chatListSearchWhere(param) {
+  const fold = value => `regexp_replace(lower(normalize(${value}, NFD)) COLLATE "C", '[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2f]', '', 'g')`;
+  const phone = value => `substring(${value} FROM '(?:^|:)([0-9]{6,15})@(c\\.us|s\\.whatsapp\\.net)$')`;
+  // Match the phone label shown by readableChatName for direct chat placeholders.
+  const visiblePhone = `CASE WHEN NOT b."isGroup" AND (
+    BTRIM(title.name) = BTRIM(b.id)
+    OR BTRIM(title.name) = regexp_replace(BTRIM(b.id), '^[^:]+:', '')
+    OR BTRIM(title.name) ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+  ) THEN '+' || COALESCE(${phone('b."waChatId"')}, ${phone('b.id')}) END`;
+  const fields = ['b.raw_name', 'b.id', 'b."waChatId"', 'b.alias_name', 'title.name', visiblePhone];
+  return `CROSS JOIN (SELECT ${fold(`${param}::text`)} AS needle) search
+WHERE search.needle <> '' AND (${fields.map(field => `strpos(${fold(field)}, search.needle) > 0`).join('\n   OR ')})`;
+}
+
+// Only searches resolve names across the whole account. Ordinary lists still
+// resolve names after pagination, and recent-message lookups are needed only
+// if the chat has no saved, raw, or alias title.
+export function chatListDecorated(inner, { searchParam, limitParam } = {}) {
   return `SELECT b.id, b."waChatId",
-     CASE
-       WHEN b."isGroup" THEN COALESCE(
-         CASE
-           WHEN b.raw_name IS NULL OR BTRIM(b.raw_name) = '' OR b.raw_name = b.id
-             OR b.raw_name = regexp_replace(b.id, '^[^:]+:', '')
-             OR b.raw_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-           THEN NULL
-           ELSE b.raw_name
-         END,
-         regexp_replace(b.id, '^[^:]+:', '')
-       )
-       WHEN sc.name IS NOT NULL THEN sc.name
-       WHEN b.raw_name IS NOT NULL
-        AND BTRIM(b.raw_name) <> ''
-        AND b.raw_name <> b.id
-        AND b.raw_name <> regexp_replace(b.id, '^[^:]+:', '')
-        AND b.raw_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-         THEN b.raw_name
-      ELSE COALESCE(
-         CASE
-           WHEN b.alias_name IS NULL OR BTRIM(b.alias_name) = ''
-             OR b.alias_name = ANY(b.alias_ids)
-             OR b.alias_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-           THEN NULL
-           ELSE BTRIM(b.alias_name)
-         END,
-         CASE
-           WHEN inbound.sender_name IS NULL
-             OR BTRIM(inbound.sender_name) = ''
-             OR inbound.sender_name = inbound.sender_id
-             OR inbound.sender_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
-             OR inbound.sender_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-           THEN NULL
-           ELSE BTRIM(inbound.sender_name)
-         END,
-         CASE
-           WHEN inbound.push_name IS NULL
-             OR BTRIM(inbound.push_name) = ''
-             OR inbound.push_name = inbound.sender_id
-             OR inbound.push_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
-             OR inbound.push_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-           THEN NULL
-           ELSE BTRIM(inbound.push_name)
-         END,
-         CASE
-           WHEN b.raw_name IS NULL OR BTRIM(b.raw_name) = '' OR b.raw_name = b.id
-             OR b.raw_name = regexp_replace(b.id, '^[^:]+:', '')
-             OR b.raw_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-           THEN NULL
-           ELSE BTRIM(b.raw_name)
-         END,
-         regexp_replace(b.id, '^[^:]+:', '')
-       )
-     END AS name,
+     title.name,
      b.preview, b."previewType", b.unread, b."isGroup", b.archived,
      b."avatarUrl", b.timestamp, b."_sortTimestamp", b."fromMe"
    FROM (${inner}) b
 LEFT JOIN LATERAL (
   SELECT BTRIM(wc.name) AS name
   FROM whatsapp_contacts wc
-  WHERE wc.account = $1
+  WHERE NOT b."isGroup"
+    AND wc.account = $1
     AND wc.jid = ANY(ARRAY[
       regexp_replace(b.id, '^[^:]+:', ''),
       regexp_replace(regexp_replace(b.id, '^[^:]+:', ''), '@c\\.us$', '@s.whatsapp.net'),
@@ -294,7 +253,23 @@ LEFT JOIN LATERAL (
   ORDER BY wc.updated_at DESC NULLS LAST,
            (wc.jid = regexp_replace(b.id, '^[^:]+:', '')) DESC
   LIMIT 1
-) sc ON b."isGroup" = false
+) sc ON true
+CROSS JOIN LATERAL (VALUES (
+  CASE
+    WHEN b.raw_name IS NULL OR BTRIM(b.raw_name) = '' OR b.raw_name = b.id
+      OR b.raw_name = regexp_replace(b.id, '^[^:]+:', '')
+      OR b.raw_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+    THEN NULL
+    ELSE b.raw_name
+  END,
+  CASE
+    WHEN b.alias_name IS NULL OR BTRIM(b.alias_name) = ''
+      OR b.alias_name = ANY(b.alias_ids)
+      OR b.alias_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+    THEN NULL
+    ELSE BTRIM(b.alias_name)
+  END
+)) stored(raw_title, alias_title)
 -- Mismo UNION ALL que last_message: con el array no constante de b.alias_ids
 -- en un solo brazo, el planner abandona el índice por conversación y escanea
 -- messages por timestamp global.
@@ -354,10 +329,38 @@ LEFT JOIN LATERAL (
      ORDER BY name_quality DESC, recent.wa_timestamp DESC
      LIMIT 1)
   ) v
+  WHERE NOT b."isGroup"
+    AND sc.name IS NULL AND stored.raw_title IS NULL AND stored.alias_title IS NULL
   ORDER BY v.name_quality DESC, v.wa_timestamp DESC
   LIMIT 1
 ) inbound ON true
-  ORDER BY b."_sortTimestamp"::timestamptz DESC NULLS LAST, b.id DESC`;
+CROSS JOIN LATERAL (VALUES (
+  CASE WHEN b."isGroup" THEN COALESCE(stored.raw_title, regexp_replace(b.id, '^[^:]+:', ''))
+    ELSE COALESCE(sc.name, stored.raw_title, stored.alias_title,
+         CASE
+           WHEN inbound.sender_name IS NULL
+             OR BTRIM(inbound.sender_name) = ''
+             OR inbound.sender_name = inbound.sender_id
+             OR inbound.sender_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
+             OR inbound.sender_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+           THEN NULL
+           ELSE BTRIM(inbound.sender_name)
+         END,
+         CASE
+           WHEN inbound.push_name IS NULL
+             OR BTRIM(inbound.push_name) = ''
+             OR inbound.push_name = inbound.sender_id
+             OR inbound.push_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
+             OR inbound.push_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+           THEN NULL
+           ELSE BTRIM(inbound.push_name)
+         END,
+         regexp_replace(b.id, '^[^:]+:', ''))
+  END
+)) title(name)
+${searchParam ? chatListSearchWhere(searchParam) : ''}
+ORDER BY b."_sortTimestamp"::timestamptz DESC NULLS LAST, b.id DESC${searchParam ? `
+LIMIT ${limitParam}` : ''}`;
 }
 
 const CHAT_LIST_ORDER_SQL = 'ORDER BY COALESCE(last_message.wa_timestamp, c.last_message_at) DESC NULLS LAST, c.id DESC';
