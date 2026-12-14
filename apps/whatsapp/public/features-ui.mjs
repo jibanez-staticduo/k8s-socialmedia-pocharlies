@@ -644,7 +644,6 @@ export function installFeatureUI({
   let filterChats = [];
 
   function updateFilterCounts() {
-    if (!filterChats.length) return;
     const local = prefs();
     const counts = { starred: local.starredMessages.length };
     for (const view of ['all', 'unread', 'groups', 'favorites', 'archived']) {
@@ -2676,7 +2675,8 @@ export function installFeatureUI({
     runtime.presenceStream?.close(); runtime.presenceStream = null;
     runtime.presenceEventVersion = 0;
     runtime.closeAttachMenu?.();
-    closeModal(); runtime.generation += 1; runtime.account = text(account); runtime.chat = ''; runtime.selectedChat = null; runtime.currentMessages = []; runtime.selectedMessageIds.clear(); runtime.replyTarget = null; runtime.manualUnreadKey = ''; runtime.currentView = store.read(runtime.account).view === 'archived' ? 'all' : store.read(runtime.account).view; state.chatFilter = runtime.currentView; runtime.readPending.clear(); runtime.chatListBaseline.clear(); runtime.notificationSnapshots.clear(); statusNotifications.start(runtime.account); documentRef.getElementById('feature-reply-quote')?.remove(); for (const item of documentRef.querySelectorAll('[data-feature-view]')) item.setAttribute('aria-pressed', String(item.dataset.featureView === runtime.currentView)); updateArchiveView(); void refreshLists(runtime.account);
+    filterChats = [];
+    closeModal(); runtime.generation += 1; runtime.account = text(account); runtime.chat = ''; runtime.selectedChat = null; runtime.currentMessages = []; runtime.selectedMessageIds.clear(); runtime.replyTarget = null; runtime.manualUnreadKey = ''; runtime.currentView = store.read(runtime.account).view === 'archived' ? 'all' : store.read(runtime.account).view; state.chatFilter = runtime.currentView; runtime.readPending.clear(); runtime.chatListBaseline.clear(); runtime.notificationSnapshots.clear(); statusNotifications.start(runtime.account); documentRef.getElementById('feature-reply-quote')?.remove(); for (const item of documentRef.querySelectorAll('[data-feature-view]')) item.setAttribute('aria-pressed', String(item.dataset.featureView === runtime.currentView)); updateArchiveView(); updateFilterCounts(); void refreshLists(runtime.account);
   }
 
   async function markVisibleRead() {
