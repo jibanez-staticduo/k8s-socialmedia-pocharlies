@@ -21,7 +21,7 @@ export async function readChatDirectory({ query, account, archived = false, curs
   const limit = rawLimit == null || rawLimit === '' ? 100 : Number(rawLimit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw Object.assign(new Error('Invalid chat page size'), { status: 400 });
   // UX #62.2 (velocidad): el buscador del lateral filtraba solo la página cargada
-  // (100 de 1033 chats). Con q filtra el servidor por nombre/id/número/alias PN.
+  // (100 de 1033 chats). Con q busca por el nombre visible y los campos crudos.
   // shortcut: una sola página de resultados (el cliente no paginaba el filtro);
   // si algún día hace falta, el cursor codificaría también q.
   const q = typeof rawQ === 'string' ? rawQ.trim().slice(0, 100) : '';
@@ -29,11 +29,7 @@ export async function readChatDirectory({ query, account, archived = false, curs
   const chatId = typeof rawChat === 'string' ? rawChat.trim().slice(0, 512) : '';
   const cursor = (chatId || q) ? null : decodeCursor(rawCursor, account, archived);
   const args = [account, archived];
-  let search = '';
-  if (q) {
-    args.push(`%${q.replace(/[\\%_]/g, '\\$&')}%`);
-    search = `AND (c.name ILIKE $${args.length} OR c.id ILIKE $${args.length} OR c.wa_chat_id ILIKE $${args.length} OR pn_alias.name ILIKE $${args.length})`;
-  }
+  if (q) args.push(q);
   let one = '';
   if (chatId) { args.push(chatId); one = `AND c.id = $${args.length}`; }
   let after = '';
@@ -46,13 +42,15 @@ export async function readChatDirectory({ query, account, archived = false, curs
     }
   }
   args.push(limit + 1);
-  const rows = await query(chatListDecorated(`${CHAT_LIST_BASE_SQL}
+  const limitParam = `$${args.length}`;
+  const scopedSql = `${CHAT_LIST_BASE_SQL}
 AND (COALESCE(c.archived, false) OR COALESCE(pn_alias.archived, false)) = $2
-${search}
 ${one}
-${after}
-ORDER BY ${sortTime} DESC NULLS LAST, c.id DESC
-LIMIT $${args.length}`), args);
+${after}`;
+  const sql = q
+    ? chatListDecorated(scopedSql, { searchParam: '$3', limitParam })
+    : chatListDecorated(`${scopedSql}\nORDER BY ${sortTime} DESC NULLS LAST, c.id DESC\nLIMIT ${limitParam}`);
+  const rows = await query(sql, args);
   const page = rows.slice(0, limit);
   const last = page.at(-1);
   // Keep PostgreSQL's microseconds intact: JS Date would lose the cursor boundary.
