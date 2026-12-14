@@ -26,7 +26,7 @@ test('chat API returns scoped continuation cursors and rejects malformed paginat
   assert.equal((await request('/api/chats?account=personal&limit=501')).status,400);
   assert.equal((await request('/api/chats?account=personal&cursor=garbage')).status,400);
 });
-test('/api/chats con q filtra en el servidor y escapa el patrón LIKE (UX #62.2)', async t => {
+test('/api/chats con q pasa la búsqueda literal al directorio (UX #62.2)', async t => {
   const calls = [];
   const db = {query:async (sql,args) => { calls.push({sql,args}); return {rows:[{id:'chat-lola',name:'Lola',preview:'hola',previewType:'TEXT',archived:false,_sortTimestamp:'2026-09-27 12:00:00.123456'}]}; }};
   const {request} = await fixture(t,{db});
@@ -34,11 +34,10 @@ test('/api/chats con q filtra en el servidor y escapa el patrón LIKE (UX #62.2)
   assert.deepEqual(body.chats.map(chat => chat.id), ['chat-lola']);
   assert.equal(body.nextCursor, null);
   const chatCalls = calls.filter(({sql}) => /FROM conversations c/.test(sql));
-  assert.match(chatCalls[0].sql, /ILIKE \$3/);
-  assert.deepEqual(chatCalls[0].args, ['personal', false, '%lola%', 101]);
+  assert.deepEqual(chatCalls[0].args, ['personal', false, 'lola', 101]);
   await request('/api/chats?account=personal&q=100%25_');
-  const escaped = calls.filter(({sql}) => /FROM conversations c/.test(sql)).at(-1);
-  assert.deepEqual(escaped.args, ['personal', false, '%100\\%\\_%', 101]);
+  const literal = calls.filter(({sql}) => /FROM conversations c/.test(sql)).at(-1);
+  assert.deepEqual(literal.args, ['personal', false, '100%_', 101]);
 });
 async function fixture(t, extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'whatsapp-test-')); const calls = [];
