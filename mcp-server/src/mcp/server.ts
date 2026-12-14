@@ -29,6 +29,7 @@ import {
 } from '../application/unread-digest.service';
 import { DraftService } from '../application/draft.service';
 import { DatabaseRepository } from '../infrastructure/database/repository';
+import { VISIBLE_WHATSAPP_MESSAGES_SQL } from '../infrastructure/database/whatsapp-visible';
 import {
   actorRequestHeaders,
   credentialStoreEnabled,
@@ -58,18 +59,17 @@ import {
 import { SOCIALMEDIA_CONTRACT_DIGEST } from './contract.generated';
 import { verifyCurrentChatCapability } from './current-chat-capability';
 import { createCurrentChatProposal, requireCurrentChatTurn } from './current-chat-proposals';
+import { isOAuthReadTool, type OAuthAccountGrant } from './oauth-grants';
 
 const OAUTH_READ_TOOLS = SOCIAL_TOOL_REGISTRY.filter(
   definition =>
     definition.effect === 'read' &&
     definition.authScope === 'social.read' &&
-    ['social_list_accounts', 'social_list_conversations', 'social_list_messages'].includes(
-      definition.name
-    )
+    isOAuthReadTool(definition.name)
 );
 
 interface OAuthReadProfile {
-  accounts: ReadonlyArray<Pick<SocialAccount, 'channel' | 'accountId' | 'label'>>;
+  accounts: ReadonlyArray<OAuthAccountGrant>;
   audit: (tool: string | null, outcome: string) => void;
 }
 
@@ -441,31 +441,41 @@ export class MCPServer {
   }
 
   private setupHandlers(oauth?: OAuthReadProfile): void {
-    const definitions = oauth ? OAUTH_READ_TOOLS : SOCIAL_TOOL_REGISTRY;
+    const definitions = oauth
+      ? OAUTH_READ_TOOLS.filter(
+          ({ name }) => isOAuthReadTool(name) && oauth.accounts.some(account => account.tools.has(name))
+        )
+      : SOCIAL_TOOL_REGISTRY;
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: definitions.map(definition => {
         const tool = publicToolDefinition(definition);
-        if (oauth && definition.name === 'social_list_conversations') {
-          return {
-            ...tool,
-            description: 'List conversations from one authorized channel and account.',
-            inputSchema: { ...tool.inputSchema, required: ['channel', 'accountId'] },
-          };
+        if (!oauth) return tool;
+        const accountsList = definition.name === 'social_list_accounts';
+        const messagesList = definition.name === 'social_list_messages';
+        const properties: Record<string, unknown> = {
+          ...asObject(tool.inputSchema.properties),
+          channel: { type: 'string', enum: ['whatsapp'] },
+          ...(!accountsList ? { readSource: { type: 'string', enum: ['index'] } } : {}),
+        };
+        if (messagesList) {
+          delete properties.before;
+          delete properties.after;
         }
-        if (oauth && definition.name === 'social_list_messages') {
-          return {
-            ...tool,
-            description: 'List indexed messages from one authorized channel and account.',
-            inputSchema: {
-              ...tool.inputSchema,
-              properties: {
-                ...asObject(tool.inputSchema.properties),
-                readSource: { type: 'string', const: 'index' },
-              },
-            },
-          };
-        }
-        return tool;
+        return {
+          ...tool,
+          description: {
+            social_list_accounts: 'List authorized WhatsApp accounts.',
+            social_list_conversations: 'List indexed conversations from one authorized WhatsApp account.',
+            social_list_messages: 'List retained indexed chat messages from one authorized WhatsApp account.',
+          }[definition.name],
+          inputSchema: {
+            ...tool.inputSchema,
+            properties,
+            ...(!accountsList
+              ? { required: ['channel', 'accountId', ...(messagesList ? ['target'] : [])] }
+              : {}),
+          },
+        };
       }),
       ...(oauth ? {} : { _meta: { 'socialmedia/contractDigest': SOCIALMEDIA_CONTRACT_DIGEST } }),
     }));
@@ -506,34 +516,54 @@ export class MCPServer {
     args: Record<string, any>
   ): Promise<any> {
     this.validateCanonicalArguments(definition, args);
+    if (
+      !isOAuthReadTool(definition.name) ||
+      (args.channel !== undefined && args.channel !== 'whatsapp')
+    ) {
+      throw this.canonicalError('forbidden', 'Channel or operation is outside the OAuth policy');
+    }
+    const tool = definition.name;
+    const permitted = profile.accounts.filter(account => account.tools.has(tool));
     if (definition.name === 'social_list_accounts') {
-      const accounts = profile.accounts
-        .filter(account => !args.channel || account.channel === args.channel)
-        .map(({ channel, accountId, label }) => ({ channel, accountId, label }));
+      const accounts = permitted.map(({ channel, accountId, label }) => ({
+        channel, accountId, label,
+      }));
       return this.successResponse({ accounts }, 'completed');
     }
 
     const channel = this.channel(args);
     const accountId = this.string(args, 'accountId');
-    if (
-      !profile.accounts.some(account => account.channel === channel && account.accountId === accountId)
-    ) {
+    if (!permitted.some(account => account.channel === channel && account.accountId === accountId)) {
       throw this.canonicalError('forbidden', 'Social account is outside the authorized binding');
     }
-    if (definition.name === 'social_list_messages') {
-      if (args.readSource !== undefined && args.readSource !== 'index') {
-        throw this.canonicalError('invalid_request', 'This route only reads indexed messages');
-      }
-      if (channel !== 'instagram') {
-        const target = this.target(args);
-        const parsed = stripAccount(target);
-        if (parsed.id !== target && parsed.account !== accountId) {
-          throw this.canonicalError('forbidden', 'Target is outside the authorized account');
-        }
-      }
-      args.readSource = 'index';
+    if (args.readSource !== undefined && args.readSource !== 'index') {
+      throw this.canonicalError('invalid_request', 'This route only reads the local index');
     }
-    return this.executeCanonicalTool(definition, { ...args, channel, accountId }, true);
+    if (definition.name === 'social_list_conversations') {
+      const conversations = await this.repository.listVisibleWhatsAppConversations(
+        accountId,
+        args.query,
+        args.limit ?? 50
+      );
+      return this.successResponse({ conversations, count: conversations.length }, 'completed');
+    }
+
+    if (args.before !== undefined || args.after !== undefined) {
+      throw this.canonicalError('invalid_request', 'This route returns the latest retained messages');
+    }
+    const target = this.target(args);
+    const parsed = stripAccount(target);
+    if (parsed.id !== target && parsed.account !== accountId) {
+      throw this.canonicalError('forbidden', 'Target is outside the authorized account');
+    }
+    const result = await this.handleWhatsAppGetMessages({
+      chatId: target,
+      account: accountId,
+      limit: args.limit ?? 50,
+      includeAttachments: false,
+      visibleWhatsAppOnly: true,
+    });
+    return this.successResponse(this.legacyResultData(result), 'completed');
   }
 
   /**
@@ -560,13 +590,10 @@ export class MCPServer {
 
   private async executeCanonicalTool(
     definition: SocialToolDefinition,
-    args: Record<string, any>,
-    oauthRead = false
+    args: Record<string, any>
   ): Promise<any> {
-    if (!oauthRead) {
-      this.applyIdentityBinding(definition, args);
-      this.validateCanonicalArguments(definition, args);
-    }
+    this.applyIdentityBinding(definition, args);
+    this.validateCanonicalArguments(definition, args);
     if (['readCurrentChat', 'sendCurrentChat', 'deliverCurrentChat'].includes(definition.handler)) {
       const scope = verifyCurrentChatCapability(
         args.capability,
@@ -608,9 +635,7 @@ export class MCPServer {
 
     const execute = async () => {
       try {
-        const legacyResult = oauthRead
-          ? await this.dispatchCanonicalTool(definition.handler, args, true)
-          : await this.dispatchCanonicalTool(definition.handler, args);
+        const legacyResult = await this.dispatchCanonicalTool(definition.handler, args);
         const canonical = isObject(legacyResult?.__canonicalResult)
           ? legacyResult.__canonicalResult
           : null;
@@ -624,7 +649,6 @@ export class MCPServer {
           ...(canonical ? asObject(canonical.meta) : {}),
         });
       } catch (error) {
-        if (oauthRead) throw error;
         return this.errorResponse(this.errorCode(error), safeError(error), error);
       }
     };
@@ -822,11 +846,7 @@ export class MCPServer {
     }
   }
 
-  private async dispatchCanonicalTool(
-    handler: string,
-    args: Record<string, any>,
-    oauthRead = false
-  ): Promise<any> {
+  private async dispatchCanonicalTool(handler: string, args: Record<string, any>): Promise<any> {
     switch (handler) {
       case 'readCurrentChat': {
         const scope = verifyCurrentChatCapability(args.capability, 'read');
@@ -937,7 +957,7 @@ export class MCPServer {
       case 'listParticipants':
         return this.canonicalListParticipants(args);
       case 'listMessages':
-        return this.canonicalListMessages(args, oauthRead);
+        return this.canonicalListMessages(args);
       case 'searchMessages':
         return this.canonicalSearchMessages(args);
       case 'resolveTarget':
@@ -1815,7 +1835,7 @@ export class MCPServer {
     );
   }
 
-  private async canonicalListMessages(args: Record<string, any>, oauthRead = false): Promise<any> {
+  private async canonicalListMessages(args: Record<string, any>): Promise<any> {
     const channelName = this.channel(args);
     const accountIdValue = this.account(args);
     const conversationTarget = this.target(args);
@@ -1875,7 +1895,6 @@ export class MCPServer {
         account: accountIdValue,
         limit: args.limit,
         offsetId: args.before === undefined ? undefined : Number(args.before),
-        scopedAccount: oauthRead,
       });
     }
     if (source === 'index') {
@@ -4036,6 +4055,7 @@ export class MCPServer {
     includeMetadata?: boolean;
     includeAttachments?: boolean;
     account?: string;
+    visibleWhatsAppOnly?: boolean;
   }) {
     const limit = Math.max(1, Math.min(args.limit || 100, 500));
     const order = args.order === 'asc' ? 'ASC' : 'DESC';
@@ -4079,11 +4099,20 @@ export class MCPServer {
       `SELECT id, wa_message_id, conversation_id, sender_wa_id, wa_timestamp,
               direction, content, message_type, is_forwarded, reply_to_message_id,
               platform, metadata
-       FROM messages
+       FROM messages m
        WHERE ${where.join(' AND ')}
+         ${args.visibleWhatsAppOnly ? `AND m.account_id = $${params.length + 1}
+           AND EXISTS (
+             SELECT 1 FROM conversations c
+             WHERE c.id = m.conversation_id AND c.account = m.account
+               AND c.account_id = m.account_id AND c.merged_into IS NULL
+           )
+           AND ${VISIBLE_WHATSAPP_MESSAGES_SQL}` : ''}
        ORDER BY wa_timestamp ${order}, id ${order}
        LIMIT $${params.length}`,
-      params
+      args.visibleWhatsAppOnly
+        ? [...params, socialAccountId('whatsapp', normalizeAccount(args.account, 'whatsapp'))]
+        : params
     );
 
     const attachmentMap = new Map<string, any[]>();
@@ -5462,7 +5491,6 @@ export class MCPServer {
     limit?: number;
     offsetId?: number;
     account?: string;
-    scopedAccount?: boolean;
   }) {
     const target = this.telegramTopicTarget(args.chatId, args.topicId);
     const id = await this.resolveTelegramChatId(target.chatId, normalizeAccount(args.account));
@@ -5477,10 +5505,6 @@ export class MCPServer {
     if (args.offsetId) {
       params.push(args.offsetId);
       where += ` AND id < $3`;
-    }
-    if (args.scopedAccount) {
-      params.push(socialAccountId('telegram', normalizeAccount(args.account)));
-      where += ` AND platform = 'telegram' AND account_id = $${params.length}`;
     }
     where = this.appendTelegramTopicWhere(where, params, 1, target.topicId);
     const result = await this.dbClient.query(

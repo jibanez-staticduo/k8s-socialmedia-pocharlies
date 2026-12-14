@@ -43,23 +43,37 @@ for (const client of clientIds) {
     let keyStatus: number;
     let mcp: MCPServer;
     const audit = jest.fn();
-    const dispatch = jest.fn(async (_handler, _args) => ({ actor: getRequestActor().sub }));
+    const dispatch = jest.fn(async (_handler, _args) => ({ legacy: true }));
+    const visibleConversations = jest.fn(async (_account, _query, _limit) => {
+      expect(getRequestActor().sub).toBe(subject);
+      return [];
+    });
+
+    function writeGrants(grants: object[]) {
+      writeFileSync(bindingsFile, JSON.stringify({ grants }));
+    }
+
+    const primaryGrant = {
+      subject,
+      channel: 'whatsapp',
+      accountId: 'personal',
+      tools: ['social_list_accounts', 'social_list_conversations', 'social_list_messages'],
+    };
 
     beforeEach(async () => {
       dir = mkdtempSync(join(tmpdir(), 'social-oauth-test-'));
-      bindingsFile = join(dir, 'bindings.yaml');
-      writeFileSync(
-        bindingsFile,
-        `bindings: [{ sub: ${subject}, accounts: ['whatsapp:personal', 'secondary'] }]`
-      );
+      bindingsFile = join(dir, 'grants.json');
+      writeGrants([primaryGrant]);
       useTestAccounts({
         whatsapp: { personal: 'http://wa-personal', secondary: 'http://wa-secondary' },
         telegram: { personal: 'http://tg-personal' },
       });
       audit.mockClear();
       dispatch.mockClear();
+      visibleConversations.mockClear();
       mcp = Object.assign(Object.create(MCPServer.prototype), {
         dispatchCanonicalTool: dispatch,
+        repository: { listVisibleWhatsAppConversations: visibleConversations },
       });
       const config = loadOAuthMcpConfig({
         SOCIAL_MCP_OAUTH_ENABLED: 'true',
@@ -68,7 +82,7 @@ for (const client of clientIds) {
         SOCIAL_MCP_OAUTH_SUBJECT: subject,
         SOCIAL_MCP_OAUTH_CHATGPT_CLIENT_ID: clientIds[0],
         SOCIAL_MCP_OAUTH_MUSE_CLIENT_ID: clientIds[1],
-        SOCIAL_IDENTITY_BINDINGS_FILE: bindingsFile,
+        SOCIAL_MCP_OAUTH_GRANTS_FILE: bindingsFile,
       });
       if (!config) throw new Error('Fixture OAuth is disabled');
       const key = await exportJWK((await signers.good).publicKey);
@@ -184,8 +198,10 @@ for (const client of clientIds) {
         { 'X-User-Sub': 'other', 'X-User-Name': 'forged' }
       );
       expect(((await read.json()) as any).result.structuredContent.data).toEqual({
-        actor: subject,
+        conversations: [],
+        count: 0,
       });
+      expect(visibleConversations).toHaveBeenCalledWith('personal', undefined, 50);
       expect(audit).toHaveBeenLastCalledWith({
         event: 'social_mcp_oauth_tool',
         requestId: read.headers.get('x-request-id'),
@@ -218,11 +234,12 @@ for (const client of clientIds) {
         const messages = await post(call('social_list_messages', args), bearer);
         expect(((await messages.json()) as any).result.isError).toBe(true);
       }
-      writeFileSync(bindingsFile, 'bindings: []');
+      writeGrants([]);
       expect((await post(rpc('tools/list'), bearer)).status).toBe(403);
       rmSync(bindingsFile);
       expect((await post(rpc('tools/list'), bearer)).status).toBe(503);
       expect(dispatch).not.toHaveBeenCalled();
+      expect(visibleConversations).not.toHaveBeenCalled();
     });
 
     it('rejects a foreign or incomplete JWT tuple and fails closed if JWKS is down', async () => {
@@ -255,29 +272,61 @@ for (const client of clientIds) {
       expect(dispatch).not.toHaveBeenCalled();
     });
 
-    it('pins indexed Telegram history to the bound channel and account', async () => {
-      writeFileSync(
-        bindingsFile,
-        `bindings: [{ sub: ${subject}, accounts: ['telegram:personal'] }]`
+    it('filters discovery and dispatch by individual account and tool grants', async () => {
+      writeGrants([
+        primaryGrant,
+        { ...primaryGrant, accountId: 'secondary', tools: ['social_list_accounts'] },
+      ]);
+      const bearer = await token();
+      const accounts = await post(call('social_list_accounts', {}), bearer);
+      expect(((await accounts.json()) as any).result.structuredContent.data.accounts).toHaveLength(
+        2
       );
+      const conversations = await post(
+        call('social_list_conversations', { channel: 'whatsapp', accountId: 'secondary' }),
+        bearer
+      );
+      expect(((await conversations.json()) as any).result.structuredContent.error.code).toBe(
+        'forbidden'
+      );
+      expect(visibleConversations).not.toHaveBeenCalled();
+      writeGrants([{ ...primaryGrant, tools: ['social_list_accounts'] }]);
+      const list = await post(rpc('tools/list'), bearer);
+      expect(
+        ((await list.json()) as any).result.tools.map((tool: { name: string }) => tool.name)
+      ).toEqual(['social_list_accounts']);
+      const revoked = await post(
+        call('social_list_messages', {
+          channel: 'whatsapp',
+          accountId: 'personal',
+          target: '1@c.us',
+        }),
+        bearer
+      );
+      expect(((await revoked.json()) as any).error.code).toBe(-32601);
+      writeGrants([{ ...primaryGrant, tools: ['social_send_message'] }]);
+      expect((await post(rpc('tools/list'), bearer)).status).toBe(503);
+    });
+
+    it('pins indexed WhatsApp history to the granted account and retained, visible messages', async () => {
       const query = jest.fn(async (_sql: string, _values: unknown[]) => ({ rows: [] }));
-      Object.assign(mcp, {
-        dispatchCanonicalTool: MCPServer.prototype['dispatchCanonicalTool'],
-        dbClient: { query },
-      });
+      Object.assign(mcp, { dbClient: { query } });
       const response = await post(
         call('social_list_messages', {
-          channel: 'telegram',
+          channel: 'whatsapp',
           accountId: 'personal',
-          target: 'tg_42',
+          target: '1@c.us',
         }),
         await token()
       );
       expect(((await response.json()) as any).result.structuredContent.ok).toBe(true);
       expect(query).toHaveBeenCalledWith(
-        expect.stringContaining("platform = 'telegram' AND account_id = $3"),
-        ['tg_42', 50, 'telegram:personal']
+        expect.stringContaining("platform = 'whatsapp' AND account = $2"),
+        ['1@c.us', 'personal', 50, 'whatsapp:personal']
       );
+      expect(query.mock.calls[0][0]).toContain("m.metadata->>'deleted_for_me'");
+      expect(query.mock.calls[0][0]).toContain('m.account_id = $4');
+      expect(query).toHaveBeenCalledTimes(1);
     });
   });
 }
@@ -285,4 +334,30 @@ for (const client of clientIds) {
 it('disables the OAuth resource by default and rejects incomplete activation', () => {
   expect(loadOAuthMcpConfig({})).toBeNull();
   expect(() => loadOAuthMcpConfig({ SOCIAL_MCP_OAUTH_ENABLED: 'true' })).toThrow();
+});
+
+it('allows draft discovery with zero enabled clients and refuses every MCP token', async () => {
+  const config = loadOAuthMcpConfig({
+    SOCIAL_MCP_OAUTH_ENABLED: 'true',
+    SOCIAL_MCP_OAUTH_RESOURCE: resource,
+    SOCIAL_MCP_OAUTH_ISSUER: issuer,
+  })!;
+  const getKey = jest.fn();
+  const createSessionServer = jest.fn();
+  const handle = createOAuthMcpHandler(config, { createSessionServer }, getKey);
+  const server = createServer(
+    (req, res) => void handle(req, res, new URL(req.url!, resource).pathname)
+  );
+  const base = await listen(server);
+  try {
+    expect((await fetch(base + OAUTH_METADATA_PATH)).status).toBe(200);
+    const call = await fetch(base + OAUTH_MCP_PATH, {
+      headers: { Authorization: 'Bearer fixture' },
+    });
+    expect(call.status).toBe(401);
+    expect(getKey).not.toHaveBeenCalled();
+    expect(createSessionServer).not.toHaveBeenCalled();
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

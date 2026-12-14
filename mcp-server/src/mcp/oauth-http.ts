@@ -3,8 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { runWithRequestActor } from '@mcp-socialmedia/shared';
 import { createRemoteJWKSet, errors, jwtVerify, type JWTVerifyGetKey } from 'jose';
-import { getAccounts, socialAccountId } from '../domain/account-registry';
-import { identityBindingsFile, loadIdentityBindings } from '../domain/identity-bindings';
+import { loadOAuthGrants } from './oauth-grants';
 import type { MCPServer } from './server';
 
 export const OAUTH_MCP_PATH = '/mcp/oauth';
@@ -14,9 +13,9 @@ export const OAUTH_READ_SCOPE = 'social.read';
 export interface OAuthMcpConfig {
   resource: URL;
   issuer: URL;
-  subject: string;
+  subject?: string;
   clients: ReadonlyMap<string, 'chatgpt' | 'muse'>;
-  bindingsFile: string;
+  grantsFile?: string;
 }
 
 function httpsUrl(value: string | undefined, name: string): URL {
@@ -39,16 +38,18 @@ export function loadOAuthMcpConfig(env: NodeJS.ProcessEnv = process.env): OAuthM
   const subject = env.SOCIAL_MCP_OAUTH_SUBJECT?.trim();
   const chatgpt = env.SOCIAL_MCP_OAUTH_CHATGPT_CLIENT_ID?.trim();
   const muse = env.SOCIAL_MCP_OAUTH_MUSE_CLIENT_ID?.trim();
-  if (!subject || (!chatgpt && !muse) || (chatgpt && chatgpt === muse)) {
-    throw new Error('OAuth MCP requires an allowed subject and distinct configured client IDs');
-  }
-  if (!env.SOCIAL_IDENTITY_BINDINGS_FILE) {
-    throw new Error('OAuth MCP requires an explicit SOCIAL_IDENTITY_BINDINGS_FILE');
+  const grantsFile = env.SOCIAL_MCP_OAUTH_GRANTS_FILE?.trim();
+  if (chatgpt || muse) {
+    if (!subject || !grantsFile || (chatgpt && chatgpt === muse)) {
+      throw new Error(
+        'OAuth MCP requires a subject, grants file and distinct configured client IDs'
+      );
+    }
   }
   const clients = new Map<string, 'chatgpt' | 'muse'>();
   if (chatgpt) clients.set(chatgpt, 'chatgpt');
   if (muse) clients.set(muse, 'muse');
-  return { resource, issuer, subject, clients, bindingsFile: identityBindingsFile(env) };
+  return { resource, issuer, subject, clients, grantsFile };
 }
 
 const invalidTokenErrors = [
@@ -108,6 +109,11 @@ export function createOAuthMcpHandler(
       );
       reply(401, { error: invalid ? 'invalid_token' : 'unauthorized' });
     };
+    if (!config.clients.size || !config.subject || !config.grantsFile) {
+      unauthorized();
+      return;
+    }
+    const subject = config.subject;
     const token = /^Bearer +([^\s,]+)$/i.exec(req.headers.authorization ?? '')?.[1];
     if (!token || req.headersDistinct.authorization?.length !== 1) {
       unauthorized(req.headers.authorization !== undefined);
@@ -120,7 +126,7 @@ export function createOAuthMcpHandler(
         algorithms: ['RS256'],
         issuer,
         audience: resource,
-        subject: config.subject,
+        subject,
         requiredClaims: ['exp', 'iat', 'azp', 'typ'],
       }));
     } catch (error) {
@@ -149,10 +155,7 @@ export function createOAuthMcpHandler(
 
     let accounts;
     try {
-      const binding = loadIdentityBindings(config.bindingsFile).get(config.subject);
-      accounts = getAccounts().filter(account =>
-        binding?.accounts.includes(socialAccountId(account.channel, account.accountId))
-      );
+      accounts = await loadOAuthGrants(config.grantsFile, subject);
     } catch {
       reply(503, { error: 'account_policy_unavailable' });
       return;
@@ -196,7 +199,7 @@ export function createOAuthMcpHandler(
     for (const header of privateHeaders) delete req.headers[header];
     try {
       await session.connect(transport);
-      await runWithRequestActor({ sub: config.subject }, () => transport.handleRequest(req, res));
+      await runWithRequestActor({ sub: subject }, () => transport.handleRequest(req, res));
     } finally {
       await session.close();
     }
