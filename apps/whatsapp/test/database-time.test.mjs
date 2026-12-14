@@ -10,7 +10,7 @@ test('UTC message timestamps keep their instant across app container timezones a
   const script = `
     import pg from ${JSON.stringify(pgUrl)};
     import { utcDatabaseTypes } from ${JSON.stringify(moduleUrl)};
-    const client = new pg.Client({ types: utcDatabaseTypes() });
+    const client = new pg.Client({ types: utcDatabaseTypes(pg.types) });
     const decode = client._types.getTypeParser(1114, 'text');
     console.log(JSON.stringify([
       '2026-09-23 18:52:00', '2026-01-23 18:52:00',
@@ -30,7 +30,7 @@ test('UTC message timestamps keep their instant across app container timezones a
 
 test('pool overrides leave global parsers, zoned timestamps and other database types unchanged', () => {
   const original = pg.types.getTypeParser(1114);
-  const types = utcDatabaseTypes();
+  const types = utcDatabaseTypes(pg.types);
   assert.equal(pg.types.getTypeParser(1114), original);
   for (const oid of [25, 23, 1184, 1082]) assert.equal(types.getTypeParser(oid), pg.types.getTypeParser(oid));
   assert.equal(types.getTypeParser(1114, 'binary'), pg.types.getTypeParser(1114, 'binary'));

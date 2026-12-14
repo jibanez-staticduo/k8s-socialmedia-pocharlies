@@ -138,9 +138,15 @@ export function createOAuthMcpHandler(
       return;
     }
 
-    const client = typeof payload.azp === 'string' ? config.clients.get(payload.azp) : undefined;
+    const clientId = payload.azp;
+    const client = typeof clientId === 'string' ? config.clients.get(clientId) : undefined;
     const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!client || audiences.length !== 1 || payload.typ !== 'Bearer') {
+    if (
+      typeof clientId !== 'string' ||
+      !client ||
+      audiences.length !== 1 ||
+      payload.typ !== 'Bearer'
+    ) {
       unauthorized(true);
       return;
     }
@@ -155,7 +161,7 @@ export function createOAuthMcpHandler(
 
     let accounts;
     try {
-      accounts = await loadOAuthGrants(config.grantsFile, subject);
+      accounts = await loadOAuthGrants(config.grantsFile, clientId, subject);
     } catch {
       reply(503, { error: 'account_policy_unavailable' });
       return;

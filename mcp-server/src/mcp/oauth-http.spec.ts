@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,9 +44,9 @@ for (const client of clientIds) {
     let mcp: MCPServer;
     const audit = jest.fn();
     const dispatch = jest.fn(async (_handler, _args) => ({ legacy: true }));
-    const visibleConversations = jest.fn(async (_account, _query, _limit) => {
+    const visibleConversations = jest.fn(async _options => {
       expect(getRequestActor().sub).toBe(subject);
-      return [];
+      return { conversations: [], count: 0, nextCursor: null };
     });
 
     function writeGrants(grants: object[]) {
@@ -55,6 +55,7 @@ for (const client of clientIds) {
 
     const primaryGrant = {
       subject,
+      clientId: client,
       channel: 'whatsapp',
       accountId: 'personal',
       tools: ['social_list_accounts', 'social_list_conversations', 'social_list_messages'],
@@ -73,7 +74,7 @@ for (const client of clientIds) {
       visibleConversations.mockClear();
       mcp = Object.assign(Object.create(MCPServer.prototype), {
         dispatchCanonicalTool: dispatch,
-        repository: { listVisibleWhatsAppConversations: visibleConversations },
+        readOAuthDirectory: visibleConversations,
       });
       const config = loadOAuthMcpConfig({
         SOCIAL_MCP_OAUTH_ENABLED: 'true',
@@ -200,8 +201,11 @@ for (const client of clientIds) {
       expect(((await read.json()) as any).result.structuredContent.data).toEqual({
         conversations: [],
         count: 0,
+        nextCursor: null,
       });
-      expect(visibleConversations).toHaveBeenCalledWith('personal', undefined, 50);
+      expect(visibleConversations).toHaveBeenCalledWith(
+        expect.objectContaining({ account: 'personal', limit: 100 })
+      );
       expect(audit).toHaveBeenLastCalledWith({
         event: 'social_mcp_oauth_tool',
         requestId: read.headers.get('x-request-id'),
@@ -308,25 +312,48 @@ for (const client of clientIds) {
       expect((await post(rpc('tools/list'), bearer)).status).toBe(503);
     });
 
-    it('pins indexed WhatsApp history to the granted account and retained, visible messages', async () => {
-      const query = jest.fn(async (_sql: string, _values: unknown[]) => ({ rows: [] }));
-      Object.assign(mcp, { dbClient: { query } });
-      const response = await post(
-        call('social_list_messages', {
-          channel: 'whatsapp',
-          accountId: 'personal',
-          target: '1@c.us',
-        }),
-        await token()
+    it('keeps simultaneous client grants and atomic revocation independent', async () => {
+      const other = clientIds.find(id => id !== client);
+      writeGrants([
+        primaryGrant,
+        {
+          ...primaryGrant,
+          clientId: other,
+          accountId: 'secondary',
+          tools: ['social_list_accounts'],
+        },
+      ]);
+      const own = await token();
+      const different = await token({ azp: other });
+      const getAccounts = async (bearer: string) => {
+        const response = await post(call('social_list_accounts', {}), bearer);
+        return ((await response.json()) as any).result.structuredContent.data.accounts;
+      };
+      expect(await getAccounts(own)).toEqual([expect.objectContaining({ accountId: 'personal' })]);
+      expect(await getAccounts(different)).toEqual([
+        expect.objectContaining({ accountId: 'secondary' }),
+      ]);
+      const rejected = await post(
+        call('social_list_conversations', { channel: 'whatsapp', accountId: 'personal' }),
+        different
       );
-      expect(((await response.json()) as any).result.structuredContent.ok).toBe(true);
-      expect(query).toHaveBeenCalledWith(
-        expect.stringContaining("platform = 'whatsapp' AND account = $2"),
-        ['1@c.us', 'personal', 50, 'whatsapp:personal']
+      expect(((await rejected.json()) as any).error.code).toBe(-32601);
+      writeFileSync(
+        bindingsFile + '.next',
+        JSON.stringify({
+          grants: [
+            {
+              ...primaryGrant,
+              clientId: other,
+              accountId: 'secondary',
+              tools: ['social_list_accounts'],
+            },
+          ],
+        })
       );
-      expect(query.mock.calls[0][0]).toContain("m.metadata->>'deleted_for_me'");
-      expect(query.mock.calls[0][0]).toContain('m.account_id = $4');
-      expect(query).toHaveBeenCalledTimes(1);
+      renameSync(bindingsFile + '.next', bindingsFile);
+      expect((await post(rpc('tools/list'), own)).status).toBe(403);
+      expect(await getAccounts(different)).toHaveLength(1);
     });
   });
 }

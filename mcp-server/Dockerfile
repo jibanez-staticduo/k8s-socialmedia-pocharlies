@@ -25,6 +25,7 @@ RUN pnpm install
 # Copy source code
 COPY mcp-server ./mcp-server
 COPY shared ./shared
+COPY apps/whatsapp/lib/chat-directory.mjs apps/whatsapp/lib/chat-history.mjs apps/whatsapp/lib/chat-names.mjs apps/whatsapp/lib/conversation-scope.mjs apps/whatsapp/lib/database-schema.mjs apps/whatsapp/lib/database-time.mjs apps/whatsapp/lib/security.mjs ./apps/whatsapp/lib/
 
 # Build shared from the packaged sources before starting the server.
 WORKDIR /app/shared

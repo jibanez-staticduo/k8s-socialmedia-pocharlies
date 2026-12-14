@@ -20,7 +20,11 @@ export function isOAuthReadTool(name: unknown): name is OAuthReadTool {
 }
 
 /** Match explicit operation grants against the enabled registry on every request. */
-export async function loadOAuthGrants(file: string, subject: string): Promise<OAuthAccountGrant[]> {
+export async function loadOAuthGrants(
+  file: string,
+  clientId: string,
+  subject: string
+): Promise<OAuthAccountGrant[]> {
   const document = JSON.parse(await readFile(file, 'utf8')) as { grants?: unknown };
   if (!Array.isArray(document?.grants)) throw new Error('Invalid OAuth MCP grants');
   const registered = getAccounts('whatsapp');
@@ -28,17 +32,21 @@ export async function loadOAuthGrants(file: string, subject: string): Promise<OA
   const permitted: OAuthAccountGrant[] = [];
   for (const grant of document.grants) {
     if (
-      typeof grant?.subject !== 'string' ||
-      !grant.subject ||
+      typeof grant?.clientId !== 'string' ||
+      !grant.clientId.trim() ||
+      grant.clientId.includes('*') ||
+      typeof grant.subject !== 'string' ||
+      !grant.subject.trim() ||
+      grant.subject.includes('*') ||
       grant.channel !== 'whatsapp' ||
       typeof grant.accountId !== 'string' ||
-      !grant.accountId ||
+      !/^[a-z][a-z0-9_-]*$/.test(grant.accountId) ||
       !Array.isArray(grant.tools) ||
       !grant.tools.every(isOAuthReadTool)
     ) {
       throw new Error('Invalid OAuth MCP grant');
     }
-    if (grant.subject !== subject) continue;
+    if (grant.clientId !== clientId || grant.subject !== subject) continue;
     const key = socialAccountId(grant.channel, grant.accountId);
     if (seen.has(key)) throw new Error('Duplicate OAuth MCP grant');
     seen.add(key);

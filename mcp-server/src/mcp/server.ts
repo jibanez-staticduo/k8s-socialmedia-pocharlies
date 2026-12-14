@@ -29,7 +29,7 @@ import {
 } from '../application/unread-digest.service';
 import { DraftService } from '../application/draft.service';
 import { DatabaseRepository } from '../infrastructure/database/repository';
-import { VISIBLE_WHATSAPP_MESSAGES_SQL } from '../infrastructure/database/whatsapp-visible';
+import { readOAuthChatDirectory, readOAuthChatHistory } from './whatsapp-web-reads';
 import {
   actorRequestHeaders,
   credentialStoreEnabled,
@@ -458,8 +458,13 @@ export class MCPServer {
           ...(!accountsList ? { readSource: { type: 'string', enum: ['index'] } } : {}),
         };
         if (messagesList) {
-          delete properties.before;
+          properties.before = { type: 'string', description: 'Cursor from the preceding history page.' };
+          properties.limit = { type: 'integer', minimum: 1, maximum: 200, default: 200 };
           delete properties.after;
+        } else if (!accountsList) {
+          properties.archived = { type: 'boolean', default: false };
+          properties.cursor = { type: 'string', description: 'Cursor from the same unfiltered account/archive view.' };
+          properties.limit = { type: 'integer', minimum: 1, maximum: 500, default: 100 };
         }
         return {
           ...tool,
@@ -500,7 +505,9 @@ export class MCPServer {
         return await this.executeCanonicalTool(definition, asObject(rawArguments));
       } catch (error) {
         if (oauth) {
-          const code = this.errorCode(error);
+          const status = (error as { status?: number })?.status;
+          const code = status === 400 ? 'invalid_request' :
+            status === 404 ? 'not_found' : this.errorCode(error);
           oauth.audit(name, 'tool_error');
           return this.errorResponse(code, 'Social Media read failed');
         }
@@ -515,7 +522,12 @@ export class MCPServer {
     definition: SocialToolDefinition,
     args: Record<string, any>
   ): Promise<any> {
-    this.validateCanonicalArguments(definition, args);
+    if (definition.name === 'social_list_conversations') {
+      const { archived: _archived, cursor: _cursor, ...canonicalArgs } = args;
+      this.validateCanonicalArguments(definition, canonicalArgs);
+    } else {
+      this.validateCanonicalArguments(definition, args);
+    }
     if (
       !isOAuthReadTool(definition.name) ||
       (args.channel !== undefined && args.channel !== 'whatsapp')
@@ -540,30 +552,40 @@ export class MCPServer {
       throw this.canonicalError('invalid_request', 'This route only reads the local index');
     }
     if (definition.name === 'social_list_conversations') {
-      const conversations = await this.repository.listVisibleWhatsAppConversations(
-        accountId,
-        args.query,
-        args.limit ?? 50
-      );
-      return this.successResponse({ conversations, count: conversations.length }, 'completed');
+      if (args.archived !== undefined && typeof args.archived !== 'boolean') {
+        throw this.canonicalError('invalid_request', 'archived must be a boolean');
+      }
+      if (args.cursor !== undefined && (typeof args.cursor !== 'string' || !args.cursor)) {
+        throw this.canonicalError('invalid_request', 'cursor must be a non-empty string');
+      }
+      const result = await this.readOAuthDirectory({
+        account: accountId, q: args.query, archived: args.archived,
+        cursor: args.cursor, limit: args.limit ?? 100,
+      });
+      return this.successResponse(result, 'completed');
     }
 
-    if (args.before !== undefined || args.after !== undefined) {
-      throw this.canonicalError('invalid_request', 'This route returns the latest retained messages');
+    if (args.after !== undefined || (args.before !== undefined && typeof args.before !== 'string')) {
+      throw this.canonicalError('invalid_request', 'Only a before cursor is supported');
     }
     const target = this.target(args);
     const parsed = stripAccount(target);
     if (parsed.id !== target && parsed.account !== accountId) {
       throw this.canonicalError('forbidden', 'Target is outside the authorized account');
     }
-    const result = await this.handleWhatsAppGetMessages({
-      chatId: target,
-      account: accountId,
-      limit: args.limit ?? 50,
-      includeAttachments: false,
-      visibleWhatsAppOnly: true,
+    if (args.limit > 200) throw this.canonicalError('invalid_request', 'limit must be at most 200');
+    const result = await this.readOAuthHistory({
+      accountId, target, before: args.before, limit: args.limit ?? 200,
     });
-    return this.successResponse(this.legacyResultData(result), 'completed');
+    return this.successResponse(result, 'completed');
+  }
+
+  private readOAuthDirectory(options: Parameters<typeof readOAuthChatDirectory>[1]) {
+    return readOAuthChatDirectory(this.dbClient, options);
+  }
+
+  private readOAuthHistory(options: Parameters<typeof readOAuthChatHistory>[1]) {
+    return readOAuthChatHistory(this.dbClient, options);
   }
 
   /**
@@ -4055,7 +4077,6 @@ export class MCPServer {
     includeMetadata?: boolean;
     includeAttachments?: boolean;
     account?: string;
-    visibleWhatsAppOnly?: boolean;
   }) {
     const limit = Math.max(1, Math.min(args.limit || 100, 500));
     const order = args.order === 'asc' ? 'ASC' : 'DESC';
@@ -4099,20 +4120,11 @@ export class MCPServer {
       `SELECT id, wa_message_id, conversation_id, sender_wa_id, wa_timestamp,
               direction, content, message_type, is_forwarded, reply_to_message_id,
               platform, metadata
-       FROM messages m
+       FROM messages
        WHERE ${where.join(' AND ')}
-         ${args.visibleWhatsAppOnly ? `AND m.account_id = $${params.length + 1}
-           AND EXISTS (
-             SELECT 1 FROM conversations c
-             WHERE c.id = m.conversation_id AND c.account = m.account
-               AND c.account_id = m.account_id AND c.merged_into IS NULL
-           )
-           AND ${VISIBLE_WHATSAPP_MESSAGES_SQL}` : ''}
        ORDER BY wa_timestamp ${order}, id ${order}
        LIMIT $${params.length}`,
-      args.visibleWhatsAppOnly
-        ? [...params, socialAccountId('whatsapp', normalizeAccount(args.account, 'whatsapp'))]
-        : params
+      params
     );
 
     const attachmentMap = new Map<string, any[]>();

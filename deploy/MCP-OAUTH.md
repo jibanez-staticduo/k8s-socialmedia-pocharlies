@@ -26,11 +26,16 @@ ongoing per-tool delegation to either app.
 
 The three OAuth operations are `social_list_accounts`,
 `social_list_conversations` and `social_list_messages`. They serve the local
-WhatsApp index. The conversation read projects identity, title, type and time
-from conversations with visible retained messages. The history read omits raw
-attachments, locally deleted rows, protocol messages and the special WhatsApp
-feeds. It serves the latest results. No sending, publication or provider
-operation is available through this route.
+WhatsApp index. Both the web and OAuth use the same sidebar query and
+history reader. The directory uses the web's PN/LID collapse, visible title
+and name search, last visible timestamp, archive filter and ordering. The
+unfiltered directory supports the web's account/archive cursor. Search
+returns a single page, as in the web sidebar. History resolves the same
+PN/LID aliases, uses the web's visibility predicates, and returns each page
+in chronological order with a compatible before cursor. OAuth returns a
+smaller projection without attachments, provider enrichment, preview/reply
+details, reactions, raw metadata or web-only local state. No sending or
+publication is available through this route.
 
 To authorize further access, Jordi must identify the exact channel/account
 pairs and MCP tools or operations that may be used in ChatGPT web and Muse,
@@ -80,17 +85,17 @@ SOCIAL_MCP_OAUTH_ISSUER=https://auth.staticduo.com/realms/apps
 ```
 
 For an approved client, set its dedicated client ID and these values in
-`mcp-sse`. Add a read-only private file mount at the indicated path.
+`mcp-sse`. Mount a dedicated private host directory read-only at `/identity/social-oauth`.
 
 ```dotenv
 SOCIAL_MCP_OAUTH_SUBJECT=<verified owner subject>
-SOCIAL_MCP_OAUTH_GRANTS_FILE=/identity/social-oauth-grants.json
+SOCIAL_MCP_OAUTH_GRANTS_FILE=/identity/social-oauth/grants.json
 SOCIAL_MCP_OAUTH_CHATGPT_CLIENT_ID=<approved dedicated ChatGPT client ID>
 SOCIAL_MCP_OAUTH_MUSE_CLIENT_ID=<approved dedicated Muse client ID>
 ```
 
 The mount contains JSON `{"grants":[...]}` with one object per vetted
-subject/channel/account tuple. Use the full list of audited operations only
+client ID/subject/channel/account tuple. Each client needs its own entries. Use the full list of audited operations only
 where they are authorized. The following illustrates the file shape with
 placeholders. Use a private file and never commit real values.
 
@@ -98,6 +103,7 @@ placeholders. Use a private file and never commit real values.
 {
   "grants": [
     {
+      "clientId": "<one dedicated Keycloak client ID>",
       "subject": "<verified owner subject>",
       "channel": "whatsapp",
       "accountId": "<one verified WhatsApp account>",
@@ -106,6 +112,26 @@ placeholders. Use a private file and never commit real values.
   ]
 }
 ```
+
+Use a host directory dedicated to this policy and a Compose bind in long form:
+
+```yaml
+volumes:
+  - type: bind
+    source: /private/host/path/social-oauth
+    target: /identity/social-oauth
+    read_only: true
+    bind:
+      create_host_path: false
+```
+
+For live revocation, remove that client's tuples and atomically rename the
+validated replacement file onto `grants.json` from the same directory.
+Keep the directory fixed and grant read access only to the service and its
+operator. Check that the revoked client now receives 403 and that the other
+client still completes the approved read. Access already dispatched before
+replacement may finish. A bind of the file itself can preserve the old inode.
+[Docker bind mounts](https://docs.docker.com/engine/storage/bind-mounts/).
 
 ## Issuer support and client evidence
 
@@ -127,7 +153,7 @@ Muse confidential client used `client_secret_post` and renewed
 fixed mapper ignored differences between the authorization and token
 `resource` parameters. It is not strict RFC 8707.
 
-In the isolated strict experiment, both client fixtures passed PKCE, canje
+In the isolated strict experiment, both client fixtures passed PKCE, exchange
 and refresh with the resource-client ID **and** `resource_url` equal to the MCP
 URL. An authorization/token mismatch was rejected as `invalid_target`. Muse's
 offline renewal produced a different audience when the resource-client ID
@@ -191,9 +217,10 @@ resource processing or enable ChatGPT on the strength of the Muse fixtures.
    Match the UTC and server request ID to the verified client alias and
    successful RPC. Keep token, claims containing private identifiers, form
    data and tool results out of the evidence.
-5. For per-client rollback, disable the dedicated client and remove its
-   allowlist ID. Existing tokens are denied by the resource after the new
-   allowlist takes effect. To roll back the feature, set
+5. For per-client rollback, atomically remove its grant tuples first, then
+   disable the dedicated client. Remove its runtime allowlist ID on the next
+   selective recreation. Removing the tuples cuts off existing access tokens
+   at the resource without restarting the service. To roll back the feature, set
    `SOCIAL_MCP_OAUTH_ENABLED=false`, restore the saved `mcp-sse` config and
    image digest, and recreate only that service. Test the original Bearer
    again. No database migration or production Keycloak startup change is
@@ -201,10 +228,11 @@ resource processing or enable ChatGPT on the strength of the Muse fixtures.
 
 ## Validation
 
-The revised server passed TypeScript and Jest. The real `mcp-sse` entrypoint
-was also exercised with isolated PostgreSQL, Redis and an HTTPS JWKS.
-The probe verified challenge and metadata, rejected both cross-route
-credentials, read only fixture data visible to the granted account, rejected
-another account, applied live grant revocation and retained the same legacy
-MCP session and tool catalog through the revocation. No actual user session,
-social data, app configuration, provider or production write participated.
+The PostgreSQL comparison exercises the web routes and shared OAuth
+projections with synthetic PN/LID, accented title search, archive filters,
+locally hidden and protocol rows, account/platform collisions and multi-page
+cursors with microseconds. The isolated image checks cover the zero-client
+challenge, RFC 9728 metadata, Bearer reconnect, distinct concurrent client
+grants and live atomic replacement using a read-only directory bind.
+Production acceptance still requires the approved rollout and real app
+read/refresh checks. No real app session or social data is used in the fixtures.

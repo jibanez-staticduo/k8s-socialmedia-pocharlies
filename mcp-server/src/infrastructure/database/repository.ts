@@ -8,7 +8,6 @@ import {
 } from '../../domain/entities';
 import { accountKey, normalizeAccount, stripAccount } from '../../domain/account';
 import { socialAccountId, type AccountChannel } from '../../domain/account-registry';
-import { VISIBLE_WHATSAPP_MESSAGES_SQL } from './whatsapp-visible';
 
 export class DatabaseRepository {
   constructor(private client: Pool) {}
@@ -222,30 +221,6 @@ export class DatabaseRepository {
       conversationType: row.conversation_type,
       conversationName: row.conversation_name,
     }));
-  }
-
-  async listVisibleWhatsAppConversations(accountId: string, query: string | undefined, limit: number) {
-    const result = await this.client.query<{
-      target: string;
-      type: string;
-      name: string | null;
-      lastMessageAt: Date | null;
-    }>(
-      `SELECT c.id AS target, c.type, c.name, c.last_message_at AS "lastMessageAt"
-       FROM conversations c
-       WHERE c.account_id = $1 AND c.account = $2 AND c.merged_into IS NULL
-         AND ($3::text IS NULL OR c.name ILIKE $3)
-         AND EXISTS (
-           SELECT 1 FROM messages m
-           WHERE m.conversation_id = c.id AND m.account_id = $1
-             AND m.account = $2 AND m.platform = 'whatsapp'
-             AND ${VISIBLE_WHATSAPP_MESSAGES_SQL}
-         )
-       ORDER BY c.last_message_at DESC NULLS LAST, c.id
-       LIMIT $4`,
-      [socialAccountId('whatsapp', accountId), accountId, query ? `%${query}%` : null, limit]
-    );
-    return result.rows;
   }
 
   async listConversations(options: {
