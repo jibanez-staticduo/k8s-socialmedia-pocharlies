@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { runWithRequestActor } from '@mcp-socialmedia/shared';
 import { createRemoteJWKSet, errors, jwtVerify, type JWTVerifyGetKey } from 'jose';
-import { loadOAuthGrants } from './oauth-grants';
+import { loadOAuthAuthorization } from './oauth-grants';
 import type { MCPServer } from './server';
 
 export const OAUTH_MCP_PATH = '/mcp/oauth';
@@ -97,8 +97,25 @@ export function createOAuthMcpHandler(
       });
       return;
     }
+    const requestId = randomUUID();
+    res.setHeader('X-Request-Id', requestId);
+    const reject = (
+      status: number,
+      reason: string,
+      client?: 'chatgpt' | 'muse'
+    ) => {
+      log({
+        event: 'social_mcp_oauth_rejected',
+        utc: new Date().toISOString(),
+        requestId,
+        status,
+        reason,
+        ...(client ? { client, identityVerified: true } : {}),
+      });
+      reply(status, { error: reason });
+    };
     if (req.headers.origin !== undefined && req.headers.origin !== config.resource.origin) {
-      reply(403, { error: 'forbidden_origin' });
+      reject(403, 'forbidden_origin');
       return;
     }
 
@@ -107,7 +124,7 @@ export function createOAuthMcpHandler(
         'WWW-Authenticate',
         bearerChallenge + (invalid ? ', error="invalid_token"' : '')
       );
-      reply(401, { error: invalid ? 'invalid_token' : 'unauthorized' });
+      reject(401, invalid ? 'invalid_token' : 'unauthorized');
     };
     if (!config.clients.size || !config.subject || !config.grantsFile) {
       unauthorized();
@@ -133,7 +150,7 @@ export function createOAuthMcpHandler(
       if (invalidTokenErrors.some(TokenError => error instanceof TokenError)) {
         unauthorized(true);
       } else {
-        reply(503, { error: 'identity_unavailable' });
+        reject(503, 'identity_unavailable');
       }
       return;
     }
@@ -150,24 +167,22 @@ export function createOAuthMcpHandler(
       unauthorized(true);
       return;
     }
-    if (
-      typeof payload.scope !== 'string' ||
-      !payload.scope.split(/\s+/).includes(OAUTH_READ_SCOPE)
-    ) {
+    const scopes = new Set<string>(typeof payload.scope === 'string' ? payload.scope.split(/\s+/) : []);
+    if (!scopes.has(OAUTH_READ_SCOPE)) {
       res.setHeader('WWW-Authenticate', bearerChallenge + ', error="insufficient_scope"');
-      reply(403, { error: 'insufficient_scope' });
+      reject(403, 'insufficient_scope', client);
       return;
     }
 
-    let accounts;
+    let authorization;
     try {
-      accounts = await loadOAuthGrants(config.grantsFile, clientId, subject);
+      authorization = await loadOAuthAuthorization(config.grantsFile, clientId, subject);
     } catch {
-      reply(503, { error: 'account_policy_unavailable' });
+      reject(503, 'account_policy_unavailable', client);
       return;
     }
-    if (!accounts.length) {
-      reply(403, { error: 'no_authorized_accounts' });
+    if (!authorization.accounts.length) {
+      reject(403, 'no_authorized_accounts', client);
       return;
     }
     if (req.method !== 'POST') {
@@ -176,14 +191,13 @@ export function createOAuthMcpHandler(
       return;
     }
 
-    const requestId = randomUUID();
-    res.setHeader('X-Request-Id', requestId);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
     const session = server.createSessionServer({
-      accounts,
+      authorization,
+      scopes,
       audit: (tool, outcome) =>
         log({
           event: 'social_mcp_oauth_tool',

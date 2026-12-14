@@ -6,6 +6,7 @@ import { createRemoteJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { getRequestActor } from '@mcp-socialmedia/shared';
 import { useTestAccounts } from '../domain/test-accounts';
 import { MCPServer } from './server';
+import { SOCIAL_TOOL_REGISTRY, publicToolDefinition } from './tool-registry';
 import {
   createOAuthMcpHandler,
   loadOAuthMcpConfig,
@@ -44,6 +45,10 @@ for (const client of clientIds) {
     let mcp: MCPServer;
     const audit = jest.fn();
     const dispatch = jest.fn(async (_handler, _args) => ({ legacy: true }));
+    const listConversationsFor = jest.fn(async (_channel, _account) => ({ conversations: [] }));
+    const digestStatus = jest.fn(async (_id: string) => ({
+      account: 'personal', platforms: ['telegram', 'instagram'],
+    }));
     const visibleConversations = jest.fn(async _options => {
       expect(getRequestActor().sub).toBe(subject);
       return { conversations: [], count: 0, nextCursor: null };
@@ -68,13 +73,18 @@ for (const client of clientIds) {
       useTestAccounts({
         whatsapp: { personal: 'http://wa-personal', secondary: 'http://wa-secondary' },
         telegram: { personal: 'http://tg-personal' },
+        instagram: { instagram: 'http://ig-fixture' },
       });
       audit.mockClear();
       dispatch.mockClear();
       visibleConversations.mockClear();
+      listConversationsFor.mockClear();
+      digestStatus.mockClear();
       mcp = Object.assign(Object.create(MCPServer.prototype), {
         dispatchCanonicalTool: dispatch,
         readOAuthDirectory: visibleConversations,
+        listConversationsFor,
+        unreadDigestService: { status: digestStatus },
       });
       const config = loadOAuthMcpConfig({
         SOCIAL_MCP_OAUTH_ENABLED: 'true',
@@ -267,12 +277,30 @@ for (const client of clientIds) {
         expect(response.headers.get('www-authenticate')).toContain('error="invalid_token"');
       }
       expect((await post(rpc('tools/list'), await token({}, 'foreign'))).status).toBe(401);
-      expect(
-        (await post(rpc('tools/list'), await token({ scope: 'openid social.read-extra' }))).status
-      ).toBe(403);
-      expect(
-        (await post(rpc('tools/list'), await token(), { Origin: 'https://other.example' })).status
-      ).toBe(403);
+      const insufficient = await post(
+        rpc('tools/list'), await token({ scope: 'openid social.read-extra' })
+      );
+      expect(insufficient.status).toBe(403);
+      expect(audit).toHaveBeenLastCalledWith({
+        event: 'social_mcp_oauth_rejected',
+        utc: expect.any(String),
+        requestId: insufficient.headers.get('x-request-id'),
+        status: 403,
+        reason: 'insufficient_scope',
+        client: client.slice('test-'.length),
+        identityVerified: true,
+      });
+      const wrongOrigin = await post(
+        rpc('tools/list'), await token(), { Origin: 'https://other.example' }
+      );
+      expect(wrongOrigin.status).toBe(403);
+      expect(audit).toHaveBeenLastCalledWith({
+        event: 'social_mcp_oauth_rejected',
+        utc: expect.any(String),
+        requestId: wrongOrigin.headers.get('x-request-id'),
+        status: 403,
+        reason: 'forbidden_origin',
+      });
       expect(dispatch).not.toHaveBeenCalled();
     });
 
@@ -354,6 +382,64 @@ for (const client of clientIds) {
       renameSync(bindingsFile + '.next', bindingsFile);
       expect((await post(rpc('tools/list'), own)).status).toBe(403);
       expect(await getAccounts(different)).toHaveLength(1);
+    });
+
+    it('serves the shared canonical catalog and dispatches only inside the owner binding', async () => {
+      const owner = {
+        subject,
+        clients: clientIds,
+        accounts: [
+          { channel: 'whatsapp', accountId: 'personal' },
+          { channel: 'telegram', accountId: 'personal' },
+          { channel: 'instagram', accountId: 'instagram' },
+        ],
+      };
+      writeFileSync(bindingsFile, JSON.stringify({ owner }));
+      const bearer = await token({ scope: 'openid social.read social.write' });
+      const readToken = await token();
+      const readList = await post(rpc('tools/list'), readToken);
+      expect(((await readList.json()) as any).result.tools).toEqual(
+        SOCIAL_TOOL_REGISTRY.filter(tool => tool.authScope === 'social.read').map(publicToolDefinition)
+      );
+      const list = await post(rpc('tools/list'), bearer);
+      expect(SOCIAL_TOOL_REGISTRY).toHaveLength(78);
+      expect(((await list.json()) as any).result.tools).toEqual(SOCIAL_TOOL_REGISTRY.map(publicToolDefinition));
+
+      const args = { channel: 'telegram', accountId: 'personal' };
+      const read = await post(call('social_validate_account', args), bearer);
+      expect(((await read.json()) as any).result.structuredContent.ok).toBe(true);
+      expect(dispatch).toHaveBeenLastCalledWith('validateAccount', args);
+      dispatch.mockClear();
+      const aggregate = await post(call('social_list_conversations', { accountId: 'personal' }), bearer);
+      expect(((await aggregate.json()) as any).result.structuredContent.ok).toBe(true);
+      expect(listConversationsFor.mock.calls.map(([channel, account]) => [channel, account]))
+        .toEqual([['whatsapp', 'personal'], ['telegram', 'personal']]);
+
+      const denied = [
+        ['social_validate_account', { channel: 'whatsapp', accountId: 'secondary' }],
+        ['social_validate_account', { channel: 'instagram', accountId: 'personal' }],
+        ['social_get_conversation', { ...args, target: 'secondary:99' }],
+        ['social_start_digest', { ...args, channels: ['instagram'] }],
+        ['social_get_digest', { ...args, digestId: 'fixture-digest' }],
+        ['social_publish_status', { channel: 'whatsapp', accountId: 'personal', type: 'text', recipients: ['fixture'], text: 'fixture' }],
+        ['social_send_message', { ...args, target: '99', attachments: [{ url: 'https://media.example/image' }] }],
+      ] as const;
+      for (const [tool, input] of denied) {
+        const response = await post(call(tool, input), bearer);
+        expect(((await response.json()) as any).result.isError).toBe(true);
+      }
+      const write = await post(call('social_send_message', { ...args, target: '99', message: 'fixture' }), readToken);
+      expect(((await write.json()) as any).error.code).toBe(-32601);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(digestStatus).toHaveBeenCalledWith('fixture-digest');
+
+      const other = clientIds.find(id => id !== client);
+      const otherBearer = await token({ azp: other, scope: 'openid social.read social.write' });
+      writeFileSync(bindingsFile + '.next', JSON.stringify({ owner: { ...owner, clients: [other] } }));
+      renameSync(bindingsFile + '.next', bindingsFile);
+      expect((await post(rpc('tools/list'), bearer)).status).toBe(403);
+      const otherList = await post(rpc('tools/list'), otherBearer);
+      expect(((await otherList.json()) as any).result.tools).toHaveLength(78);
     });
   });
 }
