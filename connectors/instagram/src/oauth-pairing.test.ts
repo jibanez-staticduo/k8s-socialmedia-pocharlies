@@ -428,6 +428,31 @@ test('pairing stores the long-lived credential under the sub (criterion 2)', asy
   assert.equal(put.payload.issuedAt, now);
 });
 
+test('bound pairing writes only the signed owner and label after matching the provider account', async () => {
+  const store = new FakeStore();
+  let providerId = '456';
+  const { fetch, calls } = metaFetch({
+    'api.instagram.com/oauth/access_token': () => ({ access_token: 'fixture-short' }),
+    'grant_type=ig_exchange_token': () => ({
+      access_token: 'fixture-long', expires_in: META_LONG_LIVED_EXPIRES_IN,
+    }),
+    '/me?': () => ({ id: providerId, username: 'fixture' }),
+  });
+  const now = Date.now();
+  const state = signPairingState({
+    sub: 'fixture-owner', label: 'bound-account', expectedProviderId: '123', exp: 0,
+  }, STATE_SECRET, now);
+  const deps = { code: 'fixture', state, config: CONFIG, store, fetchImpl: fetch, now };
+  await assert.rejects(pairInstagramAccount({ ...deps, boundAccountProviderId: () => undefined }), /binding/);
+  assert.equal(calls.length, 0);
+  const scoped = { ...deps, boundAccountProviderId: () => '123' };
+  await assert.rejects(pairInstagramAccount(scoped), /different account/);
+  assert.equal(store.puts.length, 0);
+  providerId = '123';
+  await pairInstagramAccount(scoped);
+  assert.deepEqual(store.puts.map(row => row.key), ['fixture-owner:bound-account']);
+});
+
 test('pairing rejects an expired state before touching Meta', async () => {
   const store = new FakeStore();
   let called = 0;

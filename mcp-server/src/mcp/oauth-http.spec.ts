@@ -422,7 +422,7 @@ for (const client of clientIds) {
         ['social_start_digest', { ...args, channels: ['instagram'] }],
         ['social_get_digest', { ...args, digestId: 'fixture-digest' }],
         ['social_publish_status', { channel: 'whatsapp', accountId: 'personal', type: 'text', recipients: ['fixture'], text: 'fixture' }],
-        ['social_send_message', { ...args, target: '99', attachments: [{ url: 'https://media.example/image' }] }],
+        ['social_send_message', { ...args, target: '99', attachments: [{ url: 'file:///fixture' }] }],
       ] as const;
       for (const [tool, input] of denied) {
         const response = await post(call(tool, input), bearer);
@@ -440,6 +440,53 @@ for (const client of clientIds) {
       expect((await post(rpc('tools/list'), bearer)).status).toBe(403);
       const otherList = await post(rpc('tools/list'), otherBearer);
       expect(((await otherList.json()) as any).result.tools).toHaveLength(78);
+    });
+
+    it('passes validated media to the canonical handler and binds pairing to the verified subject', async () => {
+      const oldSending = process.env.ENABLE_SENDING;
+      process.env.ENABLE_SENDING = 'true';
+      try {
+        writeFileSync(bindingsFile, JSON.stringify({
+          owner: {
+            subject,
+            clients: clientIds,
+            accounts: [
+              { channel: 'telegram', accountId: 'personal' },
+              { channel: 'instagram', accountId: 'instagram' },
+            ],
+          },
+        }));
+        const pairing = jest.fn(async (_method, _url, _body) => ({
+          url: 'https://www.instagram.com/oauth/authorize',
+        }));
+        Object.assign(mcp, { instagramCall: pairing });
+        const bearer = await token({ scope: 'openid social.read social.write' });
+        const url = 'data:image/png;base64,ZmFrZQ==';
+        const sent = await post(call('social_send_message', {
+          channel: 'telegram', accountId: 'personal', target: '99',
+          attachments: [{ url }],
+        }), bearer);
+        expect(((await sent.json()) as any).result.structuredContent.ok).toBe(true);
+        expect(dispatch).toHaveBeenCalledWith('sendMessage', expect.objectContaining({
+          attachments: [expect.objectContaining({ url })],
+        }));
+
+        const pair = { channel: 'instagram', action: 'startPairing' };
+        for (const accountId of [undefined, 'unbound']) {
+          const denied = await post(call('social_manage_session', { ...pair, accountId }), bearer);
+          expect(((await denied.json()) as any).result.isError).toBe(true);
+        }
+        expect(pairing).not.toHaveBeenCalled();
+        const response = await post(call('social_manage_session', { ...pair, accountId: 'instagram' }),
+          bearer, { 'X-User-Sub': 'forged' });
+        expect(((await response.json()) as any).result.structuredContent.ok).toBe(true);
+        expect(pairing).toHaveBeenCalledWith('POST', '/api/v1/oauth/instagram/authorize-bound', {
+          subject, account: 'instagram',
+        });
+      } finally {
+        if (oldSending === undefined) delete process.env.ENABLE_SENDING;
+        else process.env.ENABLE_SENDING = oldSending;
+      }
     });
   });
 }

@@ -30,6 +30,7 @@ import {
 import { DraftService } from '../application/draft.service';
 import { DatabaseRepository } from '../infrastructure/database/repository';
 import { readOAuthChatDirectory, readOAuthChatHistory } from './whatsapp-web-reads';
+import { MAX_OAUTH_MEDIA_BYTES, resolveOAuthMedia } from './oauth-media';
 import {
   actorRequestHeaders,
   credentialStoreEnabled,
@@ -634,9 +635,6 @@ export class MCPServer {
       requireBound('whatsapp', verifyCurrentChatCapability(args.capability, operation).account);
     } else if (handler !== 'listConversations' || (args.channel !== undefined && args.accountId !== undefined)) {
       const channel = this.channel(args);
-      if (handler === 'manageSession' && args.action === 'startPairing') {
-        throw this.canonicalError('forbidden', 'Pairing can introduce an account outside the owner binding');
-      }
       const account = requireBound(channel, this.string(args, 'accountId'));
       for (const field of ['target', 'fromTarget', 'group', 'messageId', 'replyTo']) {
         const value = args[field];
@@ -663,14 +661,50 @@ export class MCPServer {
         for (const platform of digest.platforms) requireBound(platform, digest.account);
       }
     }
-    // The existing connector paths accept media sources from inside the private network.
-    if (
-      args.attachments?.length || (args.media && !String(args.media.url).startsWith('data:')) ||
-      args.fileUrl || args.mediaUrl ||
-      (handler === 'updateMyProfile' && args.photoUrl) || (handler === 'publishStatus' && args.url)
-    ) {
-      throw this.canonicalError('unsupported_capability', 'OAuth media inputs require a bounded connector fetch');
+  }
+
+  private async prepareOAuthMedia(handler: string, args: Record<string, any>): Promise<Record<string, any>> {
+    const signal = AbortSignal.timeout(15_000);
+    let remaining = MAX_OAUTH_MEDIA_BYTES;
+    const load = async (value: string, limit = MAX_OAUTH_MEDIA_BYTES) => {
+      try {
+        const media = await resolveOAuthMedia(value, Math.min(remaining, limit), signal);
+        remaining -= media.bytes.length;
+        return { ...media, dataUrl: `data:${media.mimeType};base64,${media.bytes.toString('base64')}` };
+      } catch {
+        throw this.canonicalError('invalid_request', 'Media reference is unavailable or violates the download limits');
+      }
+    };
+    if (handler === 'sendMessage' && args.attachments?.length && args.channel !== 'instagram') {
+      const attachments = [];
+      for (const attachment of args.attachments) {
+        const media = await load(attachment.url);
+        attachments.push({ ...attachment, url: media.dataUrl, name: attachment.name || media.filename });
+      }
+      return { ...args, attachments };
     }
+    if (handler === 'deliverCurrentChat' && args.media) {
+      const media = await load(args.media.url, 8 * 1024 * 1024);
+      return { ...args, media: { ...args.media, url: media.dataUrl, name: args.media.name || media.filename } };
+    }
+    if (handler === 'updateMyProfile' && args.photoUrl && !args.removePhoto) {
+      const media = await load(args.photoUrl, 8 * 1024 * 1024);
+      return { ...args, profilePhoto: { imageBase64: media.bytes.toString('base64'), mimeType: media.mimeType } };
+    }
+    if ((handler === 'sendSticker' || handler === 'sendGif') && args.fileUrl && args.channel !== 'instagram') {
+      return { ...args, fileUrl: (await load(args.fileUrl, handler === 'sendSticker' ? 1024 * 1024 : undefined)).dataUrl };
+    }
+    if (handler === 'manageChat' && args.action === 'setPhoto' && args.channel === 'telegram') {
+      return { ...args, mediaUrl: (await load(args.mediaUrl)).dataUrl };
+    }
+    if (handler === 'publishStatus' && args.type === 'image' && args.channel === 'whatsapp') {
+      const media = await load(args.url);
+      if (!['image/jpeg', 'image/png'].includes(media.mimeType)) {
+        throw this.canonicalError('invalid_request', 'Status images require JPEG or PNG media');
+      }
+      return { ...args, url: media.dataUrl };
+    }
+    return args;
   }
 
   /**
@@ -746,9 +780,12 @@ export class MCPServer {
 
     const execute = async () => {
       try {
+        const dispatchArgs = oauthAccounts ? await this.prepareOAuthMedia(definition.handler, args) : args;
         const legacyResult = oauthAccounts && definition.handler === 'listConversations'
           ? await this.canonicalListConversations(args, oauthAccounts)
-          : await this.dispatchCanonicalTool(definition.handler, args);
+          : oauthAccounts && definition.handler === 'manageSession' && args.action === 'startPairing'
+            ? await this.handleInstagramStartPairing(this.string(args, 'accountId'))
+            : await this.dispatchCanonicalTool(definition.handler, dispatchArgs);
         const canonical = isObject(legacyResult?.__canonicalResult)
           ? legacyResult.__canonicalResult
           : null;
@@ -3457,7 +3494,7 @@ export class MCPServer {
       try {
         result.photo = photoUrl
           ? await this.whatsAppCall(account, 'POST', '/api/v1/profile/me/photo', {
-              fileUrl: photoUrl,
+              ...(args.profilePhoto ?? { fileUrl: photoUrl }),
               confirm: true,
               ...this.connectorActor(),
             })
@@ -3750,7 +3787,7 @@ export class MCPServer {
    * owns the OAuth app config; this call only needs the verified actor, which
    * instagramCall forwards as x-user-sub (SC-705 pattern).
    */
-  private async handleInstagramStartPairing(): Promise<any> {
+  private async handleInstagramStartPairing(boundAccount?: string): Promise<any> {
     const actor = getRequestActor();
     if (!actor.sub) {
       throw this.canonicalError(
@@ -3758,7 +3795,9 @@ export class MCPServer {
         'Instagram pairing requires a verified user: this call carries no x-user-sub. Start it from your own chat.e-dani.com conversation.'
       );
     }
-    const data = asObject(await this.instagramCall('GET', '/api/v1/oauth/instagram/authorize-url'));
+    const data = asObject(boundAccount
+      ? await this.instagramCall('POST', '/api/v1/oauth/instagram/authorize-bound', { account: boundAccount, subject: actor.sub })
+      : await this.instagramCall('GET', '/api/v1/oauth/instagram/authorize-url'));
     return this.jsonResponse({
       action: 'startPairing',
       channel: 'instagram',
@@ -3766,7 +3805,9 @@ export class MCPServer {
       scopes: data.scopes,
       linkExpiresInSec: data.stateExpiresInSec,
       instructions:
-        'Open this link, log in with your Instagram professional account and approve. The credential is stored encrypted under YOUR user id; afterwards the MCP serves only your own accounts. To pair a second account, run this again.',
+        boundAccount
+          ? 'Open this link and approve the selected Instagram account. The connector verifies it matches the authorized account before saving the credential.'
+          : 'Open this link, log in with your Instagram professional account and approve. The credential is stored encrypted under YOUR user id; afterwards the MCP serves only your own accounts. To pair a second account, run this again.',
     });
   }
 

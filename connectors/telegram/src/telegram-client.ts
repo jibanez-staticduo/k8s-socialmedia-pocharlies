@@ -1700,6 +1700,17 @@ export class TelegramClientWrapper extends EventEmitter {
    * fails for cluster-internal URLs (WEBPAGE_MEDIA_EMPTY). Local paths pass through.
    */
   private async resolveMedia(filePath: string | Buffer): Promise<string | Buffer> {
+    if (typeof filePath === 'string' && filePath.startsWith('data:')) {
+      const maximum = 10 * 1024 * 1024;
+      if (filePath.length > 4 * Math.ceil(maximum / 3) + 128) throw new Error('Inline media is too large');
+      const encoded = /^data:[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(filePath)?.[1];
+      if (!encoded || encoded.length % 4) throw new Error('Invalid inline media');
+      const bytes = Buffer.from(encoded, 'base64');
+      if (!bytes.length || bytes.length > maximum || bytes.toString('base64') !== encoded) {
+        throw new Error('Invalid inline media');
+      }
+      return bytes;
+    }
     if (typeof filePath === 'string' && /^https?:\/\//i.test(filePath)) {
       const resp = await fetch(filePath);
       if (!resp.ok) throw new Error(`fetch media failed: ${resp.status} ${filePath}`);
