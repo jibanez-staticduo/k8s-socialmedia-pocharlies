@@ -1,0 +1,288 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRemoteJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { getRequestActor } from '@mcp-socialmedia/shared';
+import { useTestAccounts } from '../domain/test-accounts';
+import { MCPServer } from './server';
+import {
+  createOAuthMcpHandler,
+  loadOAuthMcpConfig,
+  OAUTH_MCP_PATH,
+  OAUTH_METADATA_PATH,
+} from './oauth-http';
+
+const issuer = 'https://identity.example/realms/apps';
+const resource = 'https://social.example/mcp/oauth';
+const clientIds = ['test-chatgpt', 'test-muse'];
+const subject = 'fixture-owner';
+const headers = {
+  'Content-Type': 'application/json',
+  Accept: 'application/json, text/event-stream',
+};
+const signers = {
+  good: generateKeyPair('RS256', { extractable: true }),
+  foreign: generateKeyPair('RS256'),
+};
+
+async function listen(server: Server): Promise<string> {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing fixture address');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+for (const client of clientIds) {
+  describe(client, () => {
+    let dir: string;
+    let bindingsFile: string;
+    let endpoint: string;
+    let jwks: Server;
+    let http: Server;
+    let keyStatus: number;
+    let mcp: MCPServer;
+    const audit = jest.fn();
+    const dispatch = jest.fn(async (_handler, _args) => ({ actor: getRequestActor().sub }));
+
+    beforeEach(async () => {
+      dir = mkdtempSync(join(tmpdir(), 'social-oauth-test-'));
+      bindingsFile = join(dir, 'bindings.yaml');
+      writeFileSync(
+        bindingsFile,
+        `bindings: [{ sub: ${subject}, accounts: ['whatsapp:personal', 'secondary'] }]`
+      );
+      useTestAccounts({
+        whatsapp: { personal: 'http://wa-personal', secondary: 'http://wa-secondary' },
+        telegram: { personal: 'http://tg-personal' },
+      });
+      audit.mockClear();
+      dispatch.mockClear();
+      mcp = Object.assign(Object.create(MCPServer.prototype), {
+        dispatchCanonicalTool: dispatch,
+      });
+      const config = loadOAuthMcpConfig({
+        SOCIAL_MCP_OAUTH_ENABLED: 'true',
+        SOCIAL_MCP_OAUTH_RESOURCE: resource,
+        SOCIAL_MCP_OAUTH_ISSUER: issuer,
+        SOCIAL_MCP_OAUTH_SUBJECT: subject,
+        SOCIAL_MCP_OAUTH_CHATGPT_CLIENT_ID: clientIds[0],
+        SOCIAL_MCP_OAUTH_MUSE_CLIENT_ID: clientIds[1],
+        SOCIAL_IDENTITY_BINDINGS_FILE: bindingsFile,
+      });
+      if (!config) throw new Error('Fixture OAuth is disabled');
+      const key = await exportJWK((await signers.good).publicKey);
+      keyStatus = 200;
+      jwks = createServer((_req, res) => {
+        res.writeHead(keyStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ keys: [{ ...key, kid: 'fixture', alg: 'RS256' }] }));
+      });
+      const jwksUrl = await listen(jwks);
+      const handle = createOAuthMcpHandler(
+        config,
+        mcp,
+        createRemoteJWKSet(new URL(jwksUrl)),
+        audit
+      );
+      http = createServer((req, res) => {
+        void handle(req, res, new URL(req.url ?? '/', resource).pathname).catch(error => {
+          res.writeHead(500);
+          res.end(String(error));
+        });
+      });
+      endpoint = await listen(http);
+    });
+
+    afterEach(async () => {
+      await Promise.all(
+        [http, jwks]
+          .filter(Boolean)
+          .map(server => new Promise<void>(resolve => server.close(() => resolve())))
+      );
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    async function token(overrides: object = {}, signer: keyof typeof signers = 'good') {
+      return new SignJWT({
+        iss: issuer,
+        sub: subject,
+        aud: resource,
+        azp: client,
+        typ: 'Bearer',
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 60,
+        scope: 'openid social.read',
+        ...overrides,
+      })
+        .setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
+        .sign((await signers[signer]).privateKey);
+    }
+
+    const rpc = (method: string, params = {}, notification = false) => ({
+      jsonrpc: '2.0',
+      ...(notification ? {} : { id: 1 }),
+      method,
+      params,
+    });
+    const call = (name: string, args: object) => rpc('tools/call', { name, arguments: args });
+    function post(body: object, bearer?: string, extraHeaders: Record<string, string> = {}) {
+      return fetch(endpoint + OAUTH_MCP_PATH, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+          ...extraHeaders,
+        },
+        body: JSON.stringify(body),
+      });
+    }
+
+    it('serves RFC 9728 metadata and withholds the catalog on an anonymous request', async () => {
+      const discovery = await fetch(endpoint + OAUTH_METADATA_PATH);
+      expect(discovery.status).toBe(200);
+      expect(await discovery.json()).toEqual({
+        resource,
+        authorization_servers: [issuer],
+        scopes_supported: ['social.read'],
+        bearer_methods_supported: ['header'],
+      });
+      const response = await post(rpc('tools/list'), undefined, { 'X-User-Sub': subject });
+      expect(response.status).toBe(401);
+      expect(response.headers.get('www-authenticate')).toBe(
+        'Bearer resource_metadata="https://social.example' +
+          OAUTH_METADATA_PATH +
+          '", scope="social.read"'
+      );
+      expect(await response.text()).not.toContain('social_list');
+    });
+
+    it('authenticates initialization, catalog, and reads independently and ignores forged actor headers', async () => {
+      const bearer = await token();
+      const initial = await post(
+        rpc('initialize', {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'fixture', version: '1' },
+        }),
+        bearer
+      );
+      expect(((await initial.json()) as any).result.serverInfo.name).toBe('socialmedia-mcp-server');
+      expect(initial.headers.has('mcp-session-id')).toBe(false);
+      const ready = await post(rpc('notifications/initialized', {}, true), bearer);
+      expect(ready.status).toBe(202);
+      const list = await post(rpc('tools/list'), bearer);
+      expect(
+        ((await list.json()) as any).result.tools.map((tool: { name: string }) => tool.name)
+      ).toEqual(['social_list_accounts', 'social_list_conversations', 'social_list_messages']);
+      const accounts = await post(call('social_list_accounts', {}), bearer);
+      expect(((await accounts.json()) as any).result.structuredContent.data.accounts).toEqual([
+        expect.objectContaining({ channel: 'whatsapp', accountId: 'personal' }),
+      ]);
+      const read = await post(
+        call('social_list_conversations', { channel: 'whatsapp', accountId: 'personal' }),
+        await token({ iat: Math.floor(Date.now() / 1000) + 1 }),
+        { 'X-User-Sub': 'other', 'X-User-Name': 'forged' }
+      );
+      expect(((await read.json()) as any).result.structuredContent.data).toEqual({
+        actor: subject,
+      });
+      expect(audit).toHaveBeenLastCalledWith({
+        event: 'social_mcp_oauth_tool',
+        requestId: read.headers.get('x-request-id'),
+        utc: expect.any(String),
+        client: client.slice('test-'.length),
+        identityVerified: true,
+        tool: 'social_list_conversations',
+        outcome: 'ok',
+      });
+      const replay = await post(rpc('tools/list'), undefined, { 'Mcp-Session-Id': 'borrowed' });
+      expect(replay.status).toBe(401);
+    });
+
+    it('denies foreign accounts, aggregate requests, writes and ACL revocation before dispatch', async () => {
+      const bearer = await token();
+      for (const args of [
+        { channel: 'telegram', accountId: 'personal' },
+        { channel: 'whatsapp', accountId: 'secondary' },
+        {},
+      ]) {
+        const response = await post(call('social_list_conversations', args), bearer);
+        expect(((await response.json()) as any).result.isError).toBe(true);
+      }
+      const write = await post(call('social_send_message', {}), bearer);
+      expect(((await write.json()) as any).error.code).toBe(-32601);
+      for (const args of [
+        { channel: 'whatsapp', accountId: 'personal', target: 'secondary:1@c.us' },
+        { channel: 'whatsapp', accountId: 'personal', target: '1@c.us', readSource: 'provider' },
+      ]) {
+        const messages = await post(call('social_list_messages', args), bearer);
+        expect(((await messages.json()) as any).result.isError).toBe(true);
+      }
+      writeFileSync(bindingsFile, 'bindings: []');
+      expect((await post(rpc('tools/list'), bearer)).status).toBe(403);
+      rmSync(bindingsFile);
+      expect((await post(rpc('tools/list'), bearer)).status).toBe(503);
+      expect(dispatch).not.toHaveBeenCalled();
+    });
+
+    it('rejects a foreign or incomplete JWT tuple and fails closed if JWKS is down', async () => {
+      keyStatus = 502;
+      expect((await post(rpc('tools/list'), await token())).status).toBe(503);
+      keyStatus = 200;
+      for (const claims of [
+        { iss: issuer + '-foreign' },
+        { aud: resource + '/' },
+        { aud: [resource, 'other'] },
+        { sub: 'other' },
+        { azp: 'other' },
+        { exp: 1 },
+        { exp: undefined },
+        { typ: 'ID' },
+        { typ: 'Refresh' },
+        { typ: 'Offline' },
+      ]) {
+        const response = await post(rpc('tools/list'), await token(claims));
+        expect(response.status).toBe(401);
+        expect(response.headers.get('www-authenticate')).toContain('error="invalid_token"');
+      }
+      expect((await post(rpc('tools/list'), await token({}, 'foreign'))).status).toBe(401);
+      expect(
+        (await post(rpc('tools/list'), await token({ scope: 'openid social.read-extra' }))).status
+      ).toBe(403);
+      expect(
+        (await post(rpc('tools/list'), await token(), { Origin: 'https://other.example' })).status
+      ).toBe(403);
+      expect(dispatch).not.toHaveBeenCalled();
+    });
+
+    it('pins indexed Telegram history to the bound channel and account', async () => {
+      writeFileSync(
+        bindingsFile,
+        `bindings: [{ sub: ${subject}, accounts: ['telegram:personal'] }]`
+      );
+      const query = jest.fn(async (_sql: string, _values: unknown[]) => ({ rows: [] }));
+      Object.assign(mcp, {
+        dispatchCanonicalTool: MCPServer.prototype['dispatchCanonicalTool'],
+        dbClient: { query },
+      });
+      const response = await post(
+        call('social_list_messages', {
+          channel: 'telegram',
+          accountId: 'personal',
+          target: 'tg_42',
+        }),
+        await token()
+      );
+      expect(((await response.json()) as any).result.structuredContent.ok).toBe(true);
+      expect(query).toHaveBeenCalledWith(
+        expect.stringContaining("platform = 'telegram' AND account_id = $3"),
+        ['tg_42', 50, 'telegram:personal']
+      );
+    });
+  });
+}
+
+it('disables the OAuth resource by default and rejects incomplete activation', () => {
+  expect(loadOAuthMcpConfig({})).toBeNull();
+  expect(() => loadOAuthMcpConfig({ SOCIAL_MCP_OAUTH_ENABLED: 'true' })).toThrow();
+});

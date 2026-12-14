@@ -59,6 +59,20 @@ import { SOCIALMEDIA_CONTRACT_DIGEST } from './contract.generated';
 import { verifyCurrentChatCapability } from './current-chat-capability';
 import { createCurrentChatProposal, requireCurrentChatTurn } from './current-chat-proposals';
 
+const OAUTH_READ_TOOLS = SOCIAL_TOOL_REGISTRY.filter(
+  definition =>
+    definition.effect === 'read' &&
+    definition.authScope === 'social.read' &&
+    ['social_list_accounts', 'social_list_conversations', 'social_list_messages'].includes(
+      definition.name
+    )
+);
+
+interface OAuthReadProfile {
+  accounts: ReadonlyArray<Pick<SocialAccount, 'channel' | 'accountId' | 'label'>>;
+  audit: (tool: string | null, outcome: string) => void;
+}
+
 function isObject(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -426,26 +440,100 @@ export class MCPServer {
     return url;
   }
 
-  private setupHandlers(): void {
+  private setupHandlers(oauth?: OAuthReadProfile): void {
+    const definitions = oauth ? OAUTH_READ_TOOLS : SOCIAL_TOOL_REGISTRY;
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: SOCIAL_TOOL_REGISTRY.map(publicToolDefinition),
-      _meta: { 'socialmedia/contractDigest': SOCIALMEDIA_CONTRACT_DIGEST },
+      tools: definitions.map(definition => {
+        const tool = publicToolDefinition(definition);
+        if (oauth && definition.name === 'social_list_conversations') {
+          return {
+            ...tool,
+            description: 'List conversations from one authorized channel and account.',
+            inputSchema: { ...tool.inputSchema, required: ['channel', 'accountId'] },
+          };
+        }
+        if (oauth && definition.name === 'social_list_messages') {
+          return {
+            ...tool,
+            description: 'List indexed messages from one authorized channel and account.',
+            inputSchema: {
+              ...tool.inputSchema,
+              properties: {
+                ...asObject(tool.inputSchema.properties),
+                readSource: { type: 'string', const: 'index' },
+              },
+            },
+          };
+        }
+        return tool;
+      }),
+      ...(oauth ? {} : { _meta: { 'socialmedia/contractDigest': SOCIALMEDIA_CONTRACT_DIGEST } }),
     }));
 
     this.server.setRequestHandler(CallToolRequestSchema, async request => {
       const { name, arguments: rawArguments } = request.params;
-      const definition = SOCIAL_TOOL_REGISTRY.find(candidate => candidate.name === name);
+      const definition = definitions.find(candidate => candidate.name === name);
       if (!definition) {
+        if (oauth) {
+          oauth.audit(null, 'unknown_tool');
+          throw new McpError(ErrorCode.MethodNotFound, 'Unknown tool');
+        }
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
       }
 
       try {
+        if (oauth) {
+          const result = await this.executeOAuthRead(oauth, definition, asObject(rawArguments));
+          oauth.audit(name, 'ok');
+          return result;
+        }
         return await this.executeCanonicalTool(definition, asObject(rawArguments));
       } catch (error) {
+        if (oauth) {
+          const code = this.errorCode(error);
+          oauth.audit(name, 'tool_error');
+          return this.errorResponse(code, 'Social Media read failed');
+        }
         this.logger.error({ tool: name, error: safeError(error) }, 'Canonical tool failed');
         return this.errorResponse(this.errorCode(error), safeError(error), error);
       }
     });
+  }
+
+  private async executeOAuthRead(
+    profile: OAuthReadProfile,
+    definition: SocialToolDefinition,
+    args: Record<string, any>
+  ): Promise<any> {
+    this.validateCanonicalArguments(definition, args);
+    if (definition.name === 'social_list_accounts') {
+      const accounts = profile.accounts
+        .filter(account => !args.channel || account.channel === args.channel)
+        .map(({ channel, accountId, label }) => ({ channel, accountId, label }));
+      return this.successResponse({ accounts }, 'completed');
+    }
+
+    const channel = this.channel(args);
+    const accountId = this.string(args, 'accountId');
+    if (
+      !profile.accounts.some(account => account.channel === channel && account.accountId === accountId)
+    ) {
+      throw this.canonicalError('forbidden', 'Social account is outside the authorized binding');
+    }
+    if (definition.name === 'social_list_messages') {
+      if (args.readSource !== undefined && args.readSource !== 'index') {
+        throw this.canonicalError('invalid_request', 'This route only reads indexed messages');
+      }
+      if (channel !== 'instagram') {
+        const target = this.target(args);
+        const parsed = stripAccount(target);
+        if (parsed.id !== target && parsed.account !== accountId) {
+          throw this.canonicalError('forbidden', 'Target is outside the authorized account');
+        }
+      }
+      args.readSource = 'index';
+    }
+    return this.executeCanonicalTool(definition, { ...args, channel, accountId }, true);
   }
 
   /**
@@ -472,10 +560,13 @@ export class MCPServer {
 
   private async executeCanonicalTool(
     definition: SocialToolDefinition,
-    args: Record<string, any>
+    args: Record<string, any>,
+    oauthRead = false
   ): Promise<any> {
-    this.applyIdentityBinding(definition, args);
-    this.validateCanonicalArguments(definition, args);
+    if (!oauthRead) {
+      this.applyIdentityBinding(definition, args);
+      this.validateCanonicalArguments(definition, args);
+    }
     if (['readCurrentChat', 'sendCurrentChat', 'deliverCurrentChat'].includes(definition.handler)) {
       const scope = verifyCurrentChatCapability(
         args.capability,
@@ -517,7 +608,9 @@ export class MCPServer {
 
     const execute = async () => {
       try {
-        const legacyResult = await this.dispatchCanonicalTool(definition.handler, args);
+        const legacyResult = oauthRead
+          ? await this.dispatchCanonicalTool(definition.handler, args, true)
+          : await this.dispatchCanonicalTool(definition.handler, args);
         const canonical = isObject(legacyResult?.__canonicalResult)
           ? legacyResult.__canonicalResult
           : null;
@@ -531,6 +624,7 @@ export class MCPServer {
           ...(canonical ? asObject(canonical.meta) : {}),
         });
       } catch (error) {
+        if (oauthRead) throw error;
         return this.errorResponse(this.errorCode(error), safeError(error), error);
       }
     };
@@ -728,7 +822,11 @@ export class MCPServer {
     }
   }
 
-  private async dispatchCanonicalTool(handler: string, args: Record<string, any>): Promise<any> {
+  private async dispatchCanonicalTool(
+    handler: string,
+    args: Record<string, any>,
+    oauthRead = false
+  ): Promise<any> {
     switch (handler) {
       case 'readCurrentChat': {
         const scope = verifyCurrentChatCapability(args.capability, 'read');
@@ -839,7 +937,7 @@ export class MCPServer {
       case 'listParticipants':
         return this.canonicalListParticipants(args);
       case 'listMessages':
-        return this.canonicalListMessages(args);
+        return this.canonicalListMessages(args, oauthRead);
       case 'searchMessages':
         return this.canonicalSearchMessages(args);
       case 'resolveTarget':
@@ -1717,7 +1815,7 @@ export class MCPServer {
     );
   }
 
-  private async canonicalListMessages(args: Record<string, any>): Promise<any> {
+  private async canonicalListMessages(args: Record<string, any>, oauthRead = false): Promise<any> {
     const channelName = this.channel(args);
     const accountIdValue = this.account(args);
     const conversationTarget = this.target(args);
@@ -1777,6 +1875,7 @@ export class MCPServer {
         account: accountIdValue,
         limit: args.limit,
         offsetId: args.before === undefined ? undefined : Number(args.before),
+        scopedAccount: oauthRead,
       });
     }
     if (source === 'index') {
@@ -5363,6 +5462,7 @@ export class MCPServer {
     limit?: number;
     offsetId?: number;
     account?: string;
+    scopedAccount?: boolean;
   }) {
     const target = this.telegramTopicTarget(args.chatId, args.topicId);
     const id = await this.resolveTelegramChatId(target.chatId, normalizeAccount(args.account));
@@ -5377,6 +5477,10 @@ export class MCPServer {
     if (args.offsetId) {
       params.push(args.offsetId);
       where += ` AND id < $3`;
+    }
+    if (args.scopedAccount) {
+      params.push(socialAccountId('telegram', normalizeAccount(args.account)));
+      where += ` AND platform = 'telegram' AND account_id = $${params.length}`;
     }
     where = this.appendTelegramTopicWhere(where, params, 1, target.topicId);
     const result = await this.dbClient.query(
@@ -6863,14 +6967,14 @@ export class MCPServer {
    * close over the shared services (db/redis/openai), so the swap below is cheap
    * and side-effect free.
    */
-  createSessionServer(): Server {
+  createSessionServer(oauth?: OAuthReadProfile): Server {
     const prev = this.server;
     const fresh = new Server(
       { name: 'socialmedia-mcp-server', version: '2.0.0' },
       { capabilities: { tools: {} } }
     );
     this.server = fresh;
-    this.setupHandlers();
+    this.setupHandlers(oauth);
     this.server = prev;
     return fresh;
   }
