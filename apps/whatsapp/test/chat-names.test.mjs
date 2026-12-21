@@ -61,6 +61,8 @@ test('outbound messages do not borrow the operator name', () => {
 });
 
 test('unknown direct contacts show a phone number without provider suffix', () => {
+  assert.equal(isJidPlaceholder('+34600123456', 'personal:34600123456@c.us'), true);
+  assert.equal(isJidPlaceholder('34 600 123 456', 'personal:34600123456@c.us'), true);
   assert.equal(readableChatName({ id: 'personal:34600123456@c.us', name: '34600123456@c.us', isGroup: false }), '+34600123456');
   assert.equal(readableChatName({ id: '34600123456@c.us', name: 'Agenda', isGroup: false }), 'Agenda');
   assert.equal(readableChatName({ id: '123@g.us', name: '123@g.us', isGroup: true }), '123@g.us');

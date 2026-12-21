@@ -175,6 +175,64 @@ test('contact identity keeps address-book name separate from push name and alias
   );
 });
 
+test('numeric phone labels are placeholders and cannot replace a saved name', async () => {
+  const { isWhatsAppJidLikeName } = await loadClientModule();
+  assert.equal(isWhatsAppJidLikeName('+34600111222', '34600111222@c.us'), true);
+  assert.equal(isWhatsAppJidLikeName('34 600 111 222', '34600111222@c.us'), true);
+  assert.equal(isWhatsAppJidLikeName('Ada', '34600111222@c.us'), false);
+});
+
+test('history contacts with PN/LID aliases retain a saved name after a numeric chat title', async () => {
+  const { calls, restore } = stubPoolQuery();
+  try {
+    process.env.CONNECTOR_ACCOUNT = 'personal';
+    const { BaileysClient } = await loadClientModule();
+    const client = new BaileysClient('/tmp/socialmedia-history-numeric-title-test', 'test-key');
+    const chatStore = (client as any).chatStore as Map<string, any>;
+    const lid = '12025550123@lid';
+    const pn = '34600111222@s.whatsapp.net';
+    chatStore.set(lid, { id: lid, rawJid: lid, name: '+34600111222', isGroup: false, unreadCount: 0, timestamp: 0 });
+    await (client as any).applyHistoryContacts([{
+      id: lid,
+      phoneNumber: pn,
+      name: 'Ada',
+      notify: 'Ada profile',
+    }]);
+    assert.equal(chatStore.get(lid).name, 'Ada');
+    assert.equal((client as any).contactNameFor(pn), 'Ada');
+    assert.equal((client as any).contactNameFor(lid), 'Ada');
+    assert(calls.some(call => /INSERT INTO whatsapp_contacts/i.test(call.sql)));
+  } finally {
+    restore();
+  }
+});
+
+test('messaging-history.set links lidPnMappings before applying contacts', async () => {
+  const { calls, restore } = stubPoolQuery();
+  try {
+    process.env.CONNECTOR_ACCOUNT = 'personal';
+    const { BaileysClient } = await loadClientModule();
+    const client = new BaileysClient('/tmp/socialmedia-history-mapping-test', 'test-key') as any;
+    client.historySyncOnLogin = true;
+    const handlers: Record<string, (update: any) => unknown> = {};
+    client.sock = {
+      ev: { on: (event: string, handler: (update: any) => unknown) => { handlers[event] = handler; } },
+    };
+    client.bindSocketEvents(async () => {});
+    await handlers['messaging-history.set']({
+      chats: [],
+      messages: [],
+      contacts: [{ id: '12025550123@lid', name: 'Ada' }],
+      lidPnMappings: [{ lid: '12025550123@lid', pn: '34600111222@s.whatsapp.net' }],
+      isLatest: true,
+    });
+    assert.equal(client.contactNameFor('34600111222@s.whatsapp.net'), 'Ada');
+    assert(calls.some(call => /INSERT INTO whatsapp_contacts/i.test(call.sql)));
+  } finally {
+    restore();
+  }
+});
+
 test('history contacts persist an emoji saved name for LID and PN aliases within one account', async () => {
   const { calls, restore } = stubPoolQuery();
   try {

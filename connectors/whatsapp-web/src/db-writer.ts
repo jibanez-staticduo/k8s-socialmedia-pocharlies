@@ -570,6 +570,7 @@ export async function ensureConversation(data: ConversationData): Promise<void> 
            OR conversations.name LIKE '%@c.us'
            OR conversations.name LIKE '%@s.whatsapp.net'
            OR conversations.name LIKE '%@g.us'
+           OR conversations.name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
          THEN EXCLUDED.name
          ELSE conversations.name
        END,
@@ -616,6 +617,7 @@ export async function ensureParticipant(data: ParticipantData): Promise<void> {
            OR participants.name LIKE '%@lid'
            OR participants.name LIKE '%@c.us'
            OR participants.name LIKE '%@s.whatsapp.net'
+           OR participants.name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
          THEN EXCLUDED.name
          ELSE participants.name
        END,
@@ -682,6 +684,7 @@ export async function setConversationName(
             OR conversations.name LIKE '%@c.us'
             OR conversations.name LIKE '%@s.whatsapp.net'
             OR conversations.name LIKE '%@g.us'
+            OR conversations.name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
           THEN $3
           ELSE conversations.name
         END,

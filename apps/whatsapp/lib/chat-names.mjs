@@ -55,7 +55,8 @@ export function isJidPlaceholder(value, id = '') {
   if (!name) return true;
   const identifier = typeof id === 'string' ? id.trim() : '';
   const bareIdentifier = identifier.replace(/^[^:]+:/, '');
-  return name === identifier || name === bareIdentifier || JID_SUFFIX.test(name);
+  return name === identifier || name === bareIdentifier || JID_SUFFIX.test(name)
+    || /^\+?[\d\s()._-]{6,}$/.test(name);
 }
 
 function useful(value, id) {
@@ -220,6 +221,7 @@ function chatListSearchWhere(param) {
     BTRIM(title.name) = BTRIM(b.id)
     OR BTRIM(title.name) = regexp_replace(BTRIM(b.id), '^[^:]+:', '')
     OR BTRIM(title.name) ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+    OR BTRIM(title.name) ~ '^\\+?[0-9[:space:]()._-]{6,}$'
   ) THEN '+' || COALESCE(${phone('b."waChatId"')}, ${phone('b.id')}) END`;
   const fields = ['b.raw_name', 'b.id', 'b."waChatId"', 'b.alias_name', 'title.name', visiblePhone];
   return `CROSS JOIN (SELECT ${fold(`${param}::text`)} AS needle) search
@@ -259,6 +261,7 @@ CROSS JOIN LATERAL (VALUES (
     WHEN b.raw_name IS NULL OR BTRIM(b.raw_name) = '' OR b.raw_name = b.id
       OR b.raw_name = regexp_replace(b.id, '^[^:]+:', '')
       OR b.raw_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+      OR b.raw_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
     THEN NULL
     ELSE b.raw_name
   END,
@@ -266,6 +269,7 @@ CROSS JOIN LATERAL (VALUES (
     WHEN b.alias_name IS NULL OR BTRIM(b.alias_name) = ''
       OR b.alias_name = ANY(b.alias_ids)
       OR b.alias_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+      OR b.alias_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
     THEN NULL
     ELSE BTRIM(b.alias_name)
   END
@@ -343,6 +347,7 @@ CROSS JOIN LATERAL (VALUES (
              OR inbound.sender_name = inbound.sender_id
              OR inbound.sender_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
              OR inbound.sender_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+             OR inbound.sender_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
            THEN NULL
            ELSE BTRIM(inbound.sender_name)
          END,
@@ -352,10 +357,19 @@ CROSS JOIN LATERAL (VALUES (
              OR inbound.push_name = inbound.sender_id
              OR inbound.push_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
              OR inbound.push_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+             OR inbound.push_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
            THEN NULL
            ELSE BTRIM(inbound.push_name)
          END,
-         regexp_replace(b.id, '^[^:]+:', ''))
+         CASE
+           WHEN b.raw_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+             THEN BTRIM(b.raw_name)
+           WHEN b."waChatId" ~ '(?:^|:)[0-9]{6,15}@(c\\.us|s\\.whatsapp\\.net)$'
+             THEN '+' || substring(b."waChatId" FROM '(?:^|:)([0-9]{6,15})@')
+           WHEN b.id ~ '(?:^|:)[0-9]{6,15}@(c\\.us|s\\.whatsapp\\.net)$'
+             THEN '+' || substring(b.id FROM '(?:^|:)([0-9]{6,15})@')
+           ELSE regexp_replace(b.id, '^[^:]+:', '')
+         END)
   END
 )) title(name)
 ${searchParam ? chatListSearchWhere(searchParam) : ''}
