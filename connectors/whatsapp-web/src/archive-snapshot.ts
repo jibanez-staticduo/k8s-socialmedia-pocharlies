@@ -23,8 +23,20 @@ const defaultDeps: SnapshotDeps = {
 const collectionName = 'regular_low';
 const maxPages = 16;
 
-function incomplete(reason: string): Error {
-  return new Error(`Complete WhatsApp archive snapshot is unavailable (${reason})`);
+class ArchiveSnapshotUnavailable extends Error {
+  constructor(readonly reason: string, readonly failedVerificationVersion?: number) {
+    super(`Complete WhatsApp archive snapshot is unavailable (${reason})`);
+  }
+}
+
+function retryFailureReason(error: unknown): string {
+  if (error instanceof ArchiveSnapshotUnavailable) return error.reason;
+  if (isMissingKeyError(error)) return 'missing app-state key';
+  return 'provider request or decoder failed';
+}
+
+function incomplete(reason: string): ArchiveSnapshotUnavailable {
+  return new ArchiveSnapshotUnavailable(reason);
 }
 
 function readVersion(version: unknown): number {
@@ -37,7 +49,8 @@ function readVersion(version: unknown): number {
 
 export async function readArchiveSnapshot(
   socket: ArchiveSocket,
-  deps: SnapshotDeps = defaultDeps
+  deps: SnapshotDeps = defaultDeps,
+  assertCurrent: () => void = () => {}
 ): Promise<{
   version: number;
   records: number;
@@ -45,16 +58,59 @@ export async function readArchiveSnapshot(
   pinnedStates: Map<string, boolean>;
 }> {
   try {
-    return await fetchArchiveSnapshot(socket, deps);
+    return await fetchArchiveSnapshot(socket, deps, assertCurrent, 0, true);
   } catch (error) {
     if (isMissingKeyError(error)) throw incomplete('missing app-state key');
-    throw error;
+    if (
+      !(error instanceof ArchiveSnapshotUnavailable) ||
+      error.failedVerificationVersion === undefined
+    ) {
+      throw error;
+    }
+
+    // Ask for another complete view using Baileys' force-snapshot request
+    // from the saved version. The saved version selects the provider request
+    // only: its local hash and its contents cannot prove a complete snapshot.
+    assertCurrent();
+    const saved = await socket.authState.keys.get('app-state-sync-version', [collectionName]);
+    const savedVersion = saved[collectionName]?.version;
+    const version =
+      typeof savedVersion === 'number' && Number.isSafeInteger(savedVersion) && savedVersion > 0
+        ? savedVersion
+        : 0;
+    const minimumVersion = Math.max(version, error.failedVerificationVersion);
+    const failures = [error.reason];
+    if (version > 0) {
+      try {
+        return await fetchArchiveSnapshot(socket, deps, assertCurrent, version, true, minimumVersion);
+      } catch (retryError) {
+        assertCurrent();
+        failures.push(`forced snapshot: ${retryFailureReason(retryError)}`);
+      }
+    }
+
+    // A provider can also supply the full patch chain from zero. It must
+    // start at one and reach the end with verification enabled on every patch.
+    try {
+      return await fetchArchiveSnapshot(socket, deps, assertCurrent, 0, false, minimumVersion);
+    } catch (retryError) {
+      assertCurrent();
+      failures.push(`patches from zero: ${retryFailureReason(retryError)}`);
+      throw incomplete(failures.join('; '));
+    }
   }
 }
 
-async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
-  // A version-zero snapshot reads the current archive state without changing
-  // the linked device's saved app-state versions or replaying its events.
+async function fetchArchiveSnapshot(
+  socket: ArchiveSocket,
+  deps: SnapshotDeps,
+  assertCurrent: () => void,
+  requestVersion: number,
+  requestSnapshot: boolean,
+  minimumVersion = 0
+) {
+  // Every attempt builds its state from the provider response without
+  // changing saved app-state versions or replaying events.
   const getKey = async (id: string) =>
     (await socket.authState.keys.get('app-state-sync-key', [id]))[id];
   let state = newLTHashState();
@@ -62,14 +118,16 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
   const pinnedStates = new Map<string, boolean>();
   let records = 0;
   let more = true;
+  let decodeWarning = false;
   const strictLogger = {
     trace() {},
     debug() {},
     warn() {
-      throw incomplete('app-state integrity verification failed');
+      decodeWarning = true;
     },
   };
   for (let page = 0; page < maxPages && more; page++) {
+    assertCurrent();
     const response = await socket.query(
       {
         tag: 'iq',
@@ -83,8 +141,8 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
                 tag: 'collection',
                 attrs: {
                   name: collectionName,
-                  version: String(state.version),
-                  return_snapshot: page === 0 ? 'true' : 'false',
+                  version: String(page === 0 ? requestVersion : state.version),
+                  return_snapshot: String(page === 0 && requestSnapshot),
                 },
               },
             ],
@@ -93,6 +151,7 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
       },
       60_000
     );
+    assertCurrent();
     const rawCollections = getBinaryNodeChildren(getBinaryNodeChild(response, 'sync'), 'collection')
       .filter(node => node.attrs.name === collectionName);
     if (rawCollections.length > 1) throw incomplete('provider returned duplicate collections');
@@ -108,6 +167,9 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
     if (!collection) throw incomplete('provider omitted the collection');
     if (rawPatches.length && rawPatches.length !== collection.patches.length) {
       throw incomplete('provider patch payload was missing');
+    }
+    if (page === 0 && requestVersion > 0 && !collection.snapshot) {
+      throw incomplete('provider omitted the complete snapshot at the saved version');
     }
     // Providers can return a delta chain in place of a snapshot. Starting at
     // zero is safe only when the response proves continuity from patch one.
@@ -129,6 +191,12 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
         strictLogger as any
       );
       const snapshotMutations = Object.values(decoded.mutationMap);
+      if (decodeWarning) {
+        throw new ArchiveSnapshotUnavailable(
+          `snapshot integrity verification failed at v${snapshotVersion}, decoded ${snapshotMutations.length} of ${snapshotRecords.length} records`,
+          snapshotVersion
+        );
+      }
       if (
         snapshotVersion !== decoded.state.version ||
         Object.keys(decoded.state.indexValueMap).length !== snapshotRecords.length ||
@@ -155,6 +223,12 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
         strictLogger as any,
         true
       );
+      if (decodeWarning) {
+        throw new ArchiveSnapshotUnavailable(
+          `patch integrity verification failed at v${version}`,
+          version
+        );
+      }
       if (decoded.state.version !== version) {
         throw incomplete('patch decoder did not reach the advertised version');
       }
@@ -190,6 +264,7 @@ async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
     more = collection.hasMorePatches;
   }
   if (more) throw incomplete('patch page limit exceeded');
+  if (state.version < minimumVersion) throw incomplete('provider returned an older collection');
   return { version: state.version, records, states, pinnedStates };
 }
 
@@ -198,7 +273,10 @@ export async function readCurrentArchiveSnapshot(
   currentSocket: () => ArchiveSocket | null,
   deps: SnapshotDeps = defaultDeps
 ): ReturnType<typeof readArchiveSnapshot> {
-  const snapshot = await readArchiveSnapshot(socket, deps);
-  if (currentSocket() !== socket) throw new Error('WhatsApp socket changed during archive snapshot');
+  const assertCurrent = () => {
+    if (currentSocket() !== socket) throw new Error('WhatsApp socket changed during archive snapshot');
+  };
+  const snapshot = await readArchiveSnapshot(socket, deps, assertCurrent);
+  assertCurrent();
   return snapshot;
 }
