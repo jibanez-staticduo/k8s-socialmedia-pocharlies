@@ -146,6 +146,8 @@ export interface PairingState {
   sub: string;
   /** Optional account label for a second account (`<sub>:<label>`). */
   label?: string;
+  /** Existing account selected by the authenticated MCP caller. */
+  expectedProviderId?: string;
   /** Epoch ms after which the authorize link is dead. */
   exp: number;
 }
@@ -209,7 +211,11 @@ export function verifyPairingState(
   ) {
     return null;
   }
-  return { sub: value.sub, label: value.label, exp: value.exp };
+  if (value.expectedProviderId !== undefined &&
+      (!value.label || typeof value.expectedProviderId !== 'string' || !/^\d+$/.test(value.expectedProviderId))) {
+    return null;
+  }
+  return { sub: value.sub, label: value.label, expectedProviderId: value.expectedProviderId, exp: value.exp };
 }
 
 /** The authorize URL the user opens from chat (criterion 2, step 1). */
@@ -370,6 +376,7 @@ export interface PairInstagramAccountDeps {
   store: CredentialStore;
   fetchImpl: PairingFetch;
   now?: number;
+  boundAccountProviderId?: (label: string) => string | undefined;
 }
 
 export interface PairingResult {
@@ -415,11 +422,19 @@ export async function pairInstagramAccount(deps: PairInstagramAccountDeps): Prom
   if (!state) {
     throw new Error('invalid or expired instagram pairing state');
   }
+  if (state.expectedProviderId && deps.boundAccountProviderId?.(state.label!) !== state.expectedProviderId) {
+    throw new Error('Instagram account binding is unavailable');
+  }
   const short = await exchangeAuthorizationCode(deps.code, deps.config, deps.fetchImpl);
   const long = await exchangeForLongLivedToken(short.accessToken, deps.config, deps.fetchImpl);
   const identity = await fetchInstagramIdentity(long.accessToken, deps.fetchImpl);
+  if (state.expectedProviderId &&
+      (deps.boundAccountProviderId?.(state.label!) !== state.expectedProviderId ||
+       ![identity.id, identity.userId].includes(state.expectedProviderId))) {
+    throw new Error('Instagram authorization returned a different account');
+  }
 
-  const subRow = await deps.store.get(state.sub, 'instagram');
+  const subRow = state.label ? null : await deps.store.get(state.sub, 'instagram');
   const sessionKey = sessionKeyForPairing(state.sub, state.label, subRow, identity);
   if (!IG_SESSION_KEY_RE.test(sessionKey)) {
     throw new Error(`pairing would produce an invalid session_key: ${sessionKey.slice(0, 80)}`);

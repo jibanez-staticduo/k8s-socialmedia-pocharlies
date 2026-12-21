@@ -256,6 +256,8 @@ test('publish request: confirm, explicit audience normalised + deduplicated, per
     { type: 'image', url: 'https://cdn.example/x.png', recipients: ['2222@lid'] }
   );
   const base = { confirm: true, type: 'text', text: 'hola', recipients: ['2222@lid'] };
+  const inlineImage = { ...base, type: 'image', url: 'data:image/png;base64,YQ==' };
+  assert.equal(parseStatusPublishRequest(inlineImage).url, inlineImage.url);
   for (const body of [
     { ...base, confirm: undefined },
     { ...base, confirm: 'true' },
@@ -270,6 +272,8 @@ test('publish request: confirm, explicit audience normalised + deduplicated, per
     { ...base, font: 9 },
     { ...base, backgroundColor: 'red' },
     { confirm: true, type: 'image', recipients: ['2222@lid'] },
+    { ...inlineImage, confirm: false },
+    { ...inlineImage, url: 'data:text/plain;base64,YQ==' },
     { confirm: true, type: 'image', url: 'file:///etc/passwd', recipients: ['2222@lid'] },
     { confirm: true, type: 'image', url: 'https://x/y.png', recipients: ['2222@lid'], font: 1 },
     {

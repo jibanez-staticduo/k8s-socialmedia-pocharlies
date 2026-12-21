@@ -14,6 +14,14 @@ function wrapper(client: object): TelegramClientWrapper {
 
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 
+test('decodes bounded inline input as bytes before the provider upload', async () => {
+  const client = wrapper({}) as unknown as { resolveMedia: (source: string) => Promise<Buffer | string> };
+  assert.deepEqual(await client.resolveMedia('data:image/png;base64,YQ=='), Buffer.from('a'));
+  await assert.rejects(client.resolveMedia('data:image/png;base64,YR=='), /Invalid inline media/);
+  const legacy = 'existing-filename';
+  assert.equal(await client.resolveMedia(legacy), legacy);
+});
+
 test('hung media download aborts the mtcute request after 120 seconds', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let signal: AbortSignal | undefined;

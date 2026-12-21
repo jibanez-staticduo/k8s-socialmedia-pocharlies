@@ -25,8 +25,15 @@ import {
 } from './current-chat-proposals';
 import { actorFromHeaders, runWithRequestActor } from '@mcp-socialmedia/shared';
 import { loadMcpRuntimeConfig, redisOptionsFor } from './runtime-config';
+import {
+  createOAuthMcpHandler,
+  loadOAuthMcpConfig,
+  OAUTH_MCP_PATH,
+  OAUTH_METADATA_PATH,
+} from './oauth-http';
 
 const config = loadMcpRuntimeConfig('sse');
+const oauthConfig = loadOAuthMcpConfig();
 const SSE_PORT = parseInt(process.env.MCP_SSE_PORT || '3010', 10);
 const AUTH_TOKEN = process.env.MCP_SSE_AUTH_TOKEN || '';
 const LANDING_PAGE = publicPage();
@@ -160,6 +167,7 @@ async function main() {
   console.log('[SSE] Connected to Redis');
 
   const mcpServer = createMcpServer(dbPool, redisClient, config);
+  const oauthHandler = oauthConfig ? createOAuthMcpHandler(oauthConfig, mcpServer) : null;
 
   const sessions = new Map<string, SessionRecord>();
 
@@ -220,6 +228,20 @@ async function main() {
 
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url || '/', `http://localhost:${SSE_PORT}`);
+
+    if (oauthHandler && (url.pathname === OAUTH_MCP_PATH || url.pathname === OAUTH_METADATA_PATH)) {
+      try {
+        await oauthHandler(req, res, url.pathname);
+      } catch {
+        if (res.headersSent) {
+          res.destroy();
+        } else {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'mcp_request_failed' }));
+        }
+      }
+      return;
+    }
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');

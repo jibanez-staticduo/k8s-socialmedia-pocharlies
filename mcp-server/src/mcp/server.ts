@@ -29,6 +29,8 @@ import {
 } from '../application/unread-digest.service';
 import { DraftService } from '../application/draft.service';
 import { DatabaseRepository } from '../infrastructure/database/repository';
+import { readOAuthChatDirectory, readOAuthChatHistory } from './whatsapp-web-reads';
+import { MAX_OAUTH_MEDIA_BYTES, resolveOAuthMedia } from './oauth-media';
 import {
   actorRequestHeaders,
   credentialStoreEnabled,
@@ -58,6 +60,25 @@ import {
 import { SOCIALMEDIA_CONTRACT_DIGEST } from './contract.generated';
 import { verifyCurrentChatCapability } from './current-chat-capability';
 import { createCurrentChatProposal, requireCurrentChatTurn } from './current-chat-proposals';
+import {
+  isOAuthReadTool,
+  type OAuthAuthorization,
+  type OAuthAccountGrant,
+  type OAuthOwnerAccount,
+} from './oauth-grants';
+
+const OAUTH_READ_TOOLS = SOCIAL_TOOL_REGISTRY.filter(
+  definition =>
+    definition.effect === 'read' &&
+    definition.authScope === 'social.read' &&
+    isOAuthReadTool(definition.name)
+);
+
+interface OAuthProfile {
+  authorization: OAuthAuthorization;
+  scopes: ReadonlySet<string>;
+  audit: (tool: string | null, outcome: string) => void;
+}
 
 function isObject(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -426,26 +447,264 @@ export class MCPServer {
     return url;
   }
 
-  private setupHandlers(): void {
+  private setupHandlers(oauth?: OAuthProfile): void {
+    const readPolicy = oauth?.authorization.kind === 'read' ? oauth.authorization : undefined;
+    const definitions = readPolicy
+      ? OAUTH_READ_TOOLS.filter(
+          ({ name }) => isOAuthReadTool(name) && readPolicy.accounts.some(account => account.tools.has(name))
+        )
+      : oauth
+        ? SOCIAL_TOOL_REGISTRY.filter(definition => oauth.scopes.has(definition.authScope))
+        : SOCIAL_TOOL_REGISTRY;
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: SOCIAL_TOOL_REGISTRY.map(publicToolDefinition),
-      _meta: { 'socialmedia/contractDigest': SOCIALMEDIA_CONTRACT_DIGEST },
+      tools: definitions.map(definition => {
+        const tool = publicToolDefinition(definition);
+        if (!readPolicy) return tool;
+        const accountsList = definition.name === 'social_list_accounts';
+        const messagesList = definition.name === 'social_list_messages';
+        const properties: Record<string, unknown> = {
+          ...asObject(tool.inputSchema.properties),
+          channel: { type: 'string', enum: ['whatsapp'] },
+          ...(!accountsList ? { readSource: { type: 'string', enum: ['index'] } } : {}),
+        };
+        if (messagesList) {
+          properties.before = { type: 'string', description: 'Cursor from the preceding history page.' };
+          properties.limit = { type: 'integer', minimum: 1, maximum: 200, default: 200 };
+          delete properties.after;
+        } else if (!accountsList) {
+          properties.archived = { type: 'boolean', default: false };
+          properties.cursor = { type: 'string', description: 'Cursor from the same unfiltered account/archive view.' };
+          properties.limit = { type: 'integer', minimum: 1, maximum: 500, default: 100 };
+        }
+        return {
+          ...tool,
+          description: {
+            social_list_accounts: 'List authorized WhatsApp accounts.',
+            social_list_conversations: 'List indexed conversations from one authorized WhatsApp account.',
+            social_list_messages: 'List retained indexed chat messages from one authorized WhatsApp account.',
+          }[definition.name],
+          inputSchema: {
+            ...tool.inputSchema,
+            properties,
+            ...(!accountsList
+              ? { required: ['channel', 'accountId', ...(messagesList ? ['target'] : [])] }
+              : {}),
+          },
+        };
+      }),
+      ...(readPolicy ? {} : { _meta: { 'socialmedia/contractDigest': SOCIALMEDIA_CONTRACT_DIGEST } }),
     }));
 
     this.server.setRequestHandler(CallToolRequestSchema, async request => {
       const { name, arguments: rawArguments } = request.params;
-      const definition = SOCIAL_TOOL_REGISTRY.find(candidate => candidate.name === name);
+      const definition = definitions.find(candidate => candidate.name === name);
       if (!definition) {
+        if (oauth) {
+          oauth.audit(null, 'unknown_tool');
+          throw new McpError(ErrorCode.MethodNotFound, 'Unknown tool');
+        }
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
       }
 
       try {
+        if (oauth) {
+          const args = asObject(rawArguments);
+          const result = oauth.authorization.kind === 'read'
+            ? await this.executeOAuthRead(oauth.authorization.accounts, definition, args)
+            : await this.executeOAuthOwner(oauth.authorization.accounts, oauth.scopes, definition, args);
+          oauth.audit(name, result.isError ? 'tool_error' : 'ok');
+          return result;
+        }
         return await this.executeCanonicalTool(definition, asObject(rawArguments));
       } catch (error) {
+        if (oauth) {
+          const status = (error as { status?: number })?.status;
+          const code = status === 400 ? 'invalid_request' :
+            status === 404 ? 'not_found' : this.errorCode(error);
+          oauth.audit(name, 'tool_error');
+          return this.errorResponse(code, readPolicy ? 'Social Media read failed' : 'Social Media operation failed');
+        }
         this.logger.error({ tool: name, error: safeError(error) }, 'Canonical tool failed');
         return this.errorResponse(this.errorCode(error), safeError(error), error);
       }
     });
+  }
+
+  private async executeOAuthRead(
+    accounts: readonly OAuthAccountGrant[],
+    definition: SocialToolDefinition,
+    args: Record<string, any>
+  ): Promise<any> {
+    if (definition.name === 'social_list_conversations') {
+      const { archived: _archived, cursor: _cursor, ...canonicalArgs } = args;
+      this.validateCanonicalArguments(definition, canonicalArgs);
+    } else {
+      this.validateCanonicalArguments(definition, args);
+    }
+    if (
+      !isOAuthReadTool(definition.name) ||
+      (args.channel !== undefined && args.channel !== 'whatsapp')
+    ) {
+      throw this.canonicalError('forbidden', 'Channel or operation is outside the OAuth policy');
+    }
+    const tool = definition.name;
+    const permitted = accounts.filter(account => account.tools.has(tool));
+    if (definition.name === 'social_list_accounts') {
+      const accounts = permitted.map(({ channel, accountId, label }) => ({
+        channel, accountId, label,
+      }));
+      return this.successResponse({ accounts }, 'completed');
+    }
+
+    const channel = this.channel(args);
+    const accountId = this.string(args, 'accountId');
+    if (!permitted.some(account => account.channel === channel && account.accountId === accountId)) {
+      throw this.canonicalError('forbidden', 'Social account is outside the authorized binding');
+    }
+    if (args.readSource !== undefined && args.readSource !== 'index') {
+      throw this.canonicalError('invalid_request', 'This route only reads the local index');
+    }
+    if (definition.name === 'social_list_conversations') {
+      if (args.archived !== undefined && typeof args.archived !== 'boolean') {
+        throw this.canonicalError('invalid_request', 'archived must be a boolean');
+      }
+      if (args.cursor !== undefined && (typeof args.cursor !== 'string' || !args.cursor)) {
+        throw this.canonicalError('invalid_request', 'cursor must be a non-empty string');
+      }
+      const result = await this.readOAuthDirectory({
+        account: accountId, q: args.query, archived: args.archived,
+        cursor: args.cursor, limit: args.limit ?? 100,
+      });
+      return this.successResponse(result, 'completed');
+    }
+
+    if (args.after !== undefined || (args.before !== undefined && typeof args.before !== 'string')) {
+      throw this.canonicalError('invalid_request', 'Only a before cursor is supported');
+    }
+    const target = this.target(args);
+    const parsed = stripAccount(target);
+    if (parsed.id !== target && parsed.account !== accountId) {
+      throw this.canonicalError('forbidden', 'Target is outside the authorized account');
+    }
+    if (args.limit > 200) throw this.canonicalError('invalid_request', 'limit must be at most 200');
+    const result = await this.readOAuthHistory({
+      accountId, target, before: args.before, limit: args.limit ?? 200,
+    });
+    return this.successResponse(result, 'completed');
+  }
+
+  private readOAuthDirectory(options: Parameters<typeof readOAuthChatDirectory>[1]) {
+    return readOAuthChatDirectory(this.dbClient, options);
+  }
+
+  private readOAuthHistory(options: Parameters<typeof readOAuthChatHistory>[1]) {
+    return readOAuthChatHistory(this.dbClient, options);
+  }
+
+  private async executeOAuthOwner(
+    accounts: readonly OAuthOwnerAccount[],
+    scopes: ReadonlySet<string>,
+    definition: SocialToolDefinition,
+    args: Record<string, any>
+  ): Promise<any> {
+    if (!scopes.has(definition.authScope)) {
+      throw this.canonicalError('forbidden', 'OAuth token lacks the scope required by this tool');
+    }
+    if (definition.handler === 'listAccounts') {
+      this.validateCanonicalArguments(definition, args);
+      const channel = args.channel === undefined ? undefined : this.channel(args);
+      const selected = accounts.filter(account => !channel || account.channel === channel);
+      const result = await this.canonicalListAccounts(args, selected);
+      return this.successResponse(this.legacyResultData(result), 'completed', this.canonicalMeta(definition, args));
+    }
+    return this.executeCanonicalTool(definition, args, accounts);
+  }
+
+  private async authorizeOAuthOwnerCall(
+    accounts: readonly OAuthOwnerAccount[],
+    handler: string,
+    args: Record<string, any>
+  ): Promise<void> {
+    const requireBound = (channel: SocialChannel, id: string) => {
+      const account = accounts.find(row => row.channel === channel && row.accountId === id);
+      if (!account) throw this.canonicalError('forbidden', 'Social account is outside the authorized binding');
+      return account;
+    };
+    if (handler === 'readCurrentChat' || handler === 'sendCurrentChat' || handler === 'deliverCurrentChat') {
+      const operation = handler === 'readCurrentChat' ? 'read' : handler === 'sendCurrentChat' ? 'propose' : 'send';
+      requireBound('whatsapp', verifyCurrentChatCapability(args.capability, operation).account);
+    } else if (handler !== 'listConversations' || (args.channel !== undefined && args.accountId !== undefined)) {
+      const channel = this.channel(args);
+      const account = requireBound(channel, this.string(args, 'accountId'));
+      for (const field of ['target', 'fromTarget', 'group', 'messageId', 'replyTo']) {
+        const value = args[field];
+        if (typeof value !== 'string') continue;
+        const key = value.trim();
+        if (
+          ['getGroup', 'listParticipants', 'manageSession', 'deleteMessage', 'markRead'].includes(handler) &&
+          (field === 'target' || field === 'messageId') && /[/\\?#%]/.test(key)
+        ) {
+          throw this.canonicalError('invalid_request', 'Provider reference must be a single identifier');
+        }
+        const reference = stripAccount(key);
+        const ownerNamespace = key.startsWith('personal:') ? 'personal' :
+          reference.id === key ? undefined : reference.account;
+        if (ownerNamespace && ownerNamespace !== account.namespace) {
+          throw this.canonicalError('forbidden', 'Reference is outside the selected account');
+        }
+      }
+      if (handler === 'startDigest') {
+        for (const platform of args.channels ?? []) requireBound(platform, account.accountId);
+      } else if (handler === 'getDigest' || handler === 'continueDigest') {
+        const digest = await this.unreadDigestService.status(this.string(args, 'digestId'));
+        this.assertDigestSelector(asObject(digest), args);
+        for (const platform of digest.platforms) requireBound(platform, digest.account);
+      }
+    }
+  }
+
+  private async prepareOAuthMedia(handler: string, args: Record<string, any>): Promise<Record<string, any>> {
+    const signal = AbortSignal.timeout(15_000);
+    let remaining = MAX_OAUTH_MEDIA_BYTES;
+    const load = async (value: string, limit = MAX_OAUTH_MEDIA_BYTES) => {
+      try {
+        const media = await resolveOAuthMedia(value, Math.min(remaining, limit), signal);
+        remaining -= media.bytes.length;
+        return { ...media, dataUrl: `data:${media.mimeType};base64,${media.bytes.toString('base64')}` };
+      } catch {
+        throw this.canonicalError('invalid_request', 'Media reference is unavailable or violates the download limits');
+      }
+    };
+    if (handler === 'sendMessage' && args.attachments?.length && args.channel !== 'instagram') {
+      const attachments = [];
+      for (const attachment of args.attachments) {
+        const media = await load(attachment.url);
+        attachments.push({ ...attachment, url: media.dataUrl, name: attachment.name || media.filename });
+      }
+      return { ...args, attachments };
+    }
+    if (handler === 'deliverCurrentChat' && args.media) {
+      const media = await load(args.media.url, 8 * 1024 * 1024);
+      return { ...args, media: { ...args.media, url: media.dataUrl, name: args.media.name || media.filename } };
+    }
+    if (handler === 'updateMyProfile' && args.photoUrl && !args.removePhoto) {
+      const media = await load(args.photoUrl, 8 * 1024 * 1024);
+      return { ...args, profilePhoto: { imageBase64: media.bytes.toString('base64'), mimeType: media.mimeType } };
+    }
+    if ((handler === 'sendSticker' || handler === 'sendGif') && args.fileUrl && args.channel !== 'instagram') {
+      return { ...args, fileUrl: (await load(args.fileUrl, handler === 'sendSticker' ? 1024 * 1024 : undefined)).dataUrl };
+    }
+    if (handler === 'manageChat' && args.action === 'setPhoto' && args.channel === 'telegram') {
+      return { ...args, mediaUrl: (await load(args.mediaUrl)).dataUrl };
+    }
+    if (handler === 'publishStatus' && args.type === 'image' && args.channel === 'whatsapp') {
+      const media = await load(args.url);
+      if (!['image/jpeg', 'image/png'].includes(media.mimeType)) {
+        throw this.canonicalError('invalid_request', 'Status images require JPEG or PNG media');
+      }
+      return { ...args, url: media.dataUrl };
+    }
+    return args;
   }
 
   /**
@@ -472,10 +731,12 @@ export class MCPServer {
 
   private async executeCanonicalTool(
     definition: SocialToolDefinition,
-    args: Record<string, any>
+    args: Record<string, any>,
+    oauthAccounts?: readonly OAuthOwnerAccount[]
   ): Promise<any> {
-    this.applyIdentityBinding(definition, args);
+    if (!oauthAccounts) this.applyIdentityBinding(definition, args);
     this.validateCanonicalArguments(definition, args);
+    if (oauthAccounts) await this.authorizeOAuthOwnerCall(oauthAccounts, definition.handler, args);
     if (['readCurrentChat', 'sendCurrentChat', 'deliverCurrentChat'].includes(definition.handler)) {
       const scope = verifyCurrentChatCapability(
         args.capability,
@@ -512,12 +773,19 @@ export class MCPServer {
     try {
       await this.preflightWhatsAppMessageCreation(definition.handler, args);
     } catch (error) {
-      return this.errorResponse(this.errorCode(error), safeError(error), error);
+      return oauthAccounts
+        ? this.errorResponse(this.errorCode(error), 'Social Media permission check failed')
+        : this.errorResponse(this.errorCode(error), safeError(error), error);
     }
 
     const execute = async () => {
       try {
-        const legacyResult = await this.dispatchCanonicalTool(definition.handler, args);
+        const dispatchArgs = oauthAccounts ? await this.prepareOAuthMedia(definition.handler, args) : args;
+        const legacyResult = oauthAccounts && definition.handler === 'listConversations'
+          ? await this.canonicalListConversations(args, oauthAccounts)
+          : oauthAccounts && definition.handler === 'manageSession' && args.action === 'startPairing'
+            ? await this.handleInstagramStartPairing(this.string(args, 'accountId'))
+            : await this.dispatchCanonicalTool(definition.handler, dispatchArgs);
         const canonical = isObject(legacyResult?.__canonicalResult)
           ? legacyResult.__canonicalResult
           : null;
@@ -531,7 +799,9 @@ export class MCPServer {
           ...(canonical ? asObject(canonical.meta) : {}),
         });
       } catch (error) {
-        return this.errorResponse(this.errorCode(error), safeError(error), error);
+        return oauthAccounts
+          ? this.errorResponse(this.errorCode(error), 'Social Media operation failed')
+          : this.errorResponse(this.errorCode(error), safeError(error), error);
       }
     };
 
@@ -1327,8 +1597,11 @@ export class MCPServer {
     return response.json();
   }
 
-  private async canonicalListAccounts(args: Record<string, any>): Promise<any> {
-    const status = this.legacyResultData(await this.handleMessagingStatus());
+  private async canonicalListAccounts(
+    args: Record<string, any>,
+    authorized?: readonly OAuthOwnerAccount[]
+  ): Promise<any> {
+    const status = this.legacyResultData(await this.handleMessagingStatus(authorized));
     const selectedChannel = args.channel === undefined ? undefined : this.channel(args);
     const igStatus = (accountId: string) =>
       asObject(asObject(asObject(status).instagram).accounts)[accountId] || null;
@@ -1336,7 +1609,10 @@ export class MCPServer {
     // caller's sub has no row; those entries are omitted, never listed.
     const noCredential = (item: { channel: string; accountId: string }) =>
       item.channel === 'instagram' && asObject(igStatus(item.accountId)).status === 'no_credential';
-    const candidates = getAccounts(selectedChannel, true).map(item => ({
+    const candidates = getAccounts(selectedChannel, !authorized)
+      .filter(item => !authorized || authorized.some(
+        ({ channel, accountId }) => channel === item.channel && accountId === item.accountId
+      )).map(item => ({
       channel: item.channel,
       accountId: item.accountId,
       label: item.label,
@@ -1377,7 +1653,9 @@ export class MCPServer {
     if (omitted.length) {
       const first = asObject(igStatus(omitted[0].accountId));
       const code = String(first.error || 'no_instagram_credential');
-      const message = String(first.message || 'no instagram credential for this user');
+      const message = authorized
+        ? 'No Instagram credential is available for the selected account'
+        : String(first.message || 'no instagram credential for this user');
       if (!accounts.length) throw this.canonicalError(code, message);
       return this.jsonResponse({
         contractDigest: SOCIALMEDIA_CONTRACT_DIGEST,
@@ -1398,12 +1676,16 @@ export class MCPServer {
     return getAccounts(channel);
   }
 
-  private async canonicalListConversations(args: Record<string, any>): Promise<any> {
+  private async canonicalListConversations(
+    args: Record<string, any>,
+    authorized?: readonly OAuthOwnerAccount[]
+  ): Promise<any> {
     const selectedChannel = args.channel === undefined ? undefined : this.channel(args);
     const selectedAccount =
       args.accountId === undefined ? undefined : this.string(args, 'accountId');
-    const accounts = this.configuredAccounts(selectedChannel).filter(
-      item => !selectedAccount || item.accountId === selectedAccount
+    const accounts = (authorized ?? this.configuredAccounts(selectedChannel)).filter(
+      item => (!selectedChannel || item.channel === selectedChannel) &&
+        (!selectedAccount || item.accountId === selectedAccount)
     );
     if (!accounts.length) {
       throw this.canonicalError(
@@ -1498,7 +1780,7 @@ export class MCPServer {
         partialErrors.push({
           ...account,
           code: this.errorCode(error),
-          message: safeError(error),
+          message: authorized ? 'Social Media conversation lookup failed' : safeError(error),
         });
       }
     }
@@ -3212,7 +3494,7 @@ export class MCPServer {
       try {
         result.photo = photoUrl
           ? await this.whatsAppCall(account, 'POST', '/api/v1/profile/me/photo', {
-              fileUrl: photoUrl,
+              ...(args.profilePhoto ?? { fileUrl: photoUrl }),
               confirm: true,
               ...this.connectorActor(),
             })
@@ -3505,7 +3787,7 @@ export class MCPServer {
    * owns the OAuth app config; this call only needs the verified actor, which
    * instagramCall forwards as x-user-sub (SC-705 pattern).
    */
-  private async handleInstagramStartPairing(): Promise<any> {
+  private async handleInstagramStartPairing(boundAccount?: string): Promise<any> {
     const actor = getRequestActor();
     if (!actor.sub) {
       throw this.canonicalError(
@@ -3513,7 +3795,9 @@ export class MCPServer {
         'Instagram pairing requires a verified user: this call carries no x-user-sub. Start it from your own chat.e-dani.com conversation.'
       );
     }
-    const data = asObject(await this.instagramCall('GET', '/api/v1/oauth/instagram/authorize-url'));
+    const data = asObject(boundAccount
+      ? await this.instagramCall('POST', '/api/v1/oauth/instagram/authorize-bound', { account: boundAccount, subject: actor.sub })
+      : await this.instagramCall('GET', '/api/v1/oauth/instagram/authorize-url'));
     return this.jsonResponse({
       action: 'startPairing',
       channel: 'instagram',
@@ -3521,7 +3805,9 @@ export class MCPServer {
       scopes: data.scopes,
       linkExpiresInSec: data.stateExpiresInSec,
       instructions:
-        'Open this link, log in with your Instagram professional account and approve. The credential is stored encrypted under YOUR user id; afterwards the MCP serves only your own accounts. To pair a second account, run this again.',
+        boundAccount
+          ? 'Open this link and approve the selected Instagram account. The connector verifies it matches the authorized account before saving the credential.'
+          : 'Open this link, log in with your Instagram professional account and approve. The credential is stored encrypted under YOUR user id; afterwards the MCP serves only your own accounts. To pair a second account, run this again.',
     });
   }
 
@@ -6211,8 +6497,11 @@ export class MCPServer {
     return this.jsonResponse(data);
   }
 
-  private async handleMessagingStatus() {
-    const targets = getAccounts().map(
+  private async handleMessagingStatus(authorized?: readonly OAuthOwnerAccount[]) {
+    const targets = getAccounts()
+      .filter(item => !authorized || authorized.some(
+        ({ channel, accountId }) => channel === item.channel && accountId === item.accountId
+      )).map(
       a =>
         [
           a.channel,
@@ -6863,14 +7152,14 @@ export class MCPServer {
    * close over the shared services (db/redis/openai), so the swap below is cheap
    * and side-effect free.
    */
-  createSessionServer(): Server {
+  createSessionServer(oauth?: OAuthProfile): Server {
     const prev = this.server;
     const fresh = new Server(
       { name: 'socialmedia-mcp-server', version: '2.0.0' },
       { capabilities: { tools: {} } }
     );
     this.server = fresh;
-    this.setupHandlers();
+    this.setupHandlers(oauth);
     this.server = prev;
     return fresh;
   }

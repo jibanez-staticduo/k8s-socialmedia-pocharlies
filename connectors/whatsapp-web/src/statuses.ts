@@ -301,8 +301,9 @@ export function parseStatusPublishRequest(body: Record<string, unknown>): Status
       ...(font ? { font } : {}),
     };
   }
-  if (typeof body.url !== 'string' || !/^https?:\/\/\S+$/i.test(body.url.trim())) {
-    throw invalid('url must be an http(s) URL of the image');
+  if (typeof body.url !== 'string' ||
+      !/^(?:https?:\/\/\S+|data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2})$/i.test(body.url.trim())) {
+    throw invalid('url must be an http(s) URL or an inline JPEG/PNG image');
   }
   if (text && text.length > STATUS_CAPTION_MAX_CHARS) {
     throw invalid(`text (caption) must not exceed ${STATUS_CAPTION_MAX_CHARS} characters`);

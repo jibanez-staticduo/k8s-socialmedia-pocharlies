@@ -512,6 +512,42 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
     });
   });
 
+  const boundAccountProviderId = (name: string): string | undefined => {
+    const entry = accounts.get(name);
+    if (configured && !configured.has(name)) return undefined;
+    return entry?.config.instagramUserId || entry?.config.businessAccountId || undefined;
+  };
+  app.post('/api/v1/oauth/instagram/authorize-bound', (req, res) => {
+    if (!credentialStore || !pairingConfig) {
+      res.status(503).json({ error: 'instagram_pairing_unavailable' });
+      return;
+    }
+    const actor = actorFromHeaders(req.headers);
+    const { subject, account } = req.body ?? {};
+    if (!actor.sub || subject !== actor.sub || typeof account !== 'string' ||
+        !/^[a-z][a-z0-9_-]*$/.test(account) || !IG_SESSION_KEY_RE.test(`${subject}:${account}`)) {
+      res.status(400).json({ error: 'invalid_account_binding' });
+      return;
+    }
+    const expectedProviderId = boundAccountProviderId(account);
+    if (!expectedProviderId || !/^\d+$/.test(expectedProviderId)) {
+      res.status(404).json({ error: 'unbound_provider_account' });
+      return;
+    }
+    const state = signPairingState(
+      { sub: subject, label: account, expectedProviderId, exp: 0 },
+      pairingConfig.stateSecret,
+      Date.now(),
+      PAIRING_STATE_TTL_SEC * 1000
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      url: buildAuthorizeUrl(pairingConfig, state),
+      scopes: IG_PAIRING_SCOPES,
+      stateExpiresInSec: PAIRING_STATE_TTL_SEC,
+    });
+  });
+
   function pairingPage(title: string, body: string): string {
     return (
       '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
@@ -556,6 +592,7 @@ export async function createInstagramApp(opts: InstagramAppOptions): Promise<Exp
         config: pairingConfig,
         store: credentialStore,
         fetchImpl: globalThis.fetch as unknown as PairingFetch,
+        boundAccountProviderId,
       });
       res
         .type('html')
