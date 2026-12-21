@@ -200,6 +200,8 @@ test('the next pairing keeps the NCT salt of its INITIAL_BOOTSTRAP history sync'
   );
   assert.ok(socketOptions.length > 0);
   assert.doesNotMatch(socketOptions, /shouldSyncHistoryMessage/);
+  assert.match(socketOptions, /browser: \['mcp-socialmedia', 'Chrome', '1\.0\.0'\]/);
+  assert.match(socketOptions, /syncFullHistory: this\.historySyncOnLogin/);
   for (const syncType of [
     T.INITIAL_BOOTSTRAP,
     T.NON_BLOCKING_DATA,
