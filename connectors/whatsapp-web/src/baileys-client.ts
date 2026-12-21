@@ -59,7 +59,6 @@ import {
   WAPatchCreate,
   GroupMetadata,
   GroupParticipant,
-  Browsers,
   generateMessageIDV2,
   generateWAMessageFromContent,
 } from '@whiskeysockets/baileys';
@@ -1909,10 +1908,8 @@ export class BaileysClient extends EventEmitter {
           keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
         },
         printQRInTerminal: false,
-        browser:
-          this.historySyncOnLogin && !state.creds.me
-            ? Browsers.macOS('Desktop')
-            : ['mcp-socialmedia', 'Chrome', '1.0.0'],
+        // Baileys rc13 Desktop pairing can close with 428 before emitting a QR.
+        browser: ['mcp-socialmedia', 'Chrome', '1.0.0'],
         // Use a dedicated pino logger silencing inner noise; bumping to info
         // is too chatty.
         logger: baileysLogger,

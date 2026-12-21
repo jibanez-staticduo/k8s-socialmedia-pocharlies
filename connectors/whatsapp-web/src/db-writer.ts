@@ -6,6 +6,7 @@ import { namespaceAccountId } from '@mcp-socialmedia/shared';
 import pg from 'pg';
 import { readFileSync } from 'node:fs';
 import { WhatsAppCustomerAllowlistStatus, WhatsAppCustomerTokenStatus } from './contact-sync';
+import { normalizeArchiveChatId } from './archive-jid';
 
 // SC-1239 C2: no hardcoded fallback. This connector writes every incoming
 // message straight to Postgres, so a missing DATABASE_URL is a fatal config
@@ -1244,14 +1245,17 @@ export async function applyArchiveSnapshot(
 ): Promise<{ archived: number; created: number }> {
   if (!Number.isFinite(startedAt.getTime())) throw new Error('Invalid archive snapshot time');
   const account = connectorAccount();
+  const archivedChats = chats.filter(chat => chat.archived).map(chat => {
+    const jid = normalizeArchiveChatId(chat.jid);
+    if (!jid) throw new Error('Invalid archive snapshot chat');
+    const bareIds = [jid, ...(chat.aliases || []).map(alias => normalizeArchiveChatId(stripAccountKey(alias)))]
+      .filter((id): id is string => id !== null)
+      .flatMap(jidAliases);
+    return { ...chat, jid, bareIds: [...new Set(bareIds)] };
+  });
   const archivedIds = Array.from(
     new Set(
-      chats
-        .filter(chat => chat.archived)
-        .flatMap(chat => [chat.jid, ...(chat.aliases || [])])
-        .filter(jid => /@(?:g\.us|c\.us|s\.whatsapp\.net|lid)$/.test(jid))
-        .flatMap(jid => jidAliases(stripAccountKey(jid)))
-        .flatMap(jid => [jid, accountKey(jid)])
+      archivedChats.flatMap(chat => chat.bareIds.flatMap(jid => [jid, accountKey(jid)]))
     )
   );
   const db = await getPool().connect();
@@ -1267,21 +1271,10 @@ export async function applyArchiveSnapshot(
          AND (wa_chat_id IS NULL OR wa_chat_id <> ALL($3::text[]))`,
       [account, startedAt, archivedIds]
     );
-    for (const chat of chats) {
-      if (!chat.archived) continue;
-      if (!/@(?:g\.us|c\.us|s\.whatsapp\.net|lid)$/.test(chat.jid)) {
-        throw new Error('Invalid archive snapshot chat');
-      }
-      const bareIds = Array.from(
-        new Set(
-          [chat.jid, ...(chat.aliases || [])]
-            .filter(jid => /@(?:g\.us|c\.us|s\.whatsapp\.net|lid)$/.test(jid))
-            .flatMap(jid => jidAliases(stripAccountKey(jid)))
-        )
-      );
+    for (const { jid, bareIds, name } of archivedChats) {
       const ids = Array.from(new Set([...bareIds.map(accountKey), ...bareIds]));
-      const hint = chat.name?.trim();
-      const usefulHint = hint && !/@(?:g\.us|c\.us|s\.whatsapp\.net|lid)$/.test(hint) ? hint : null;
+      const hint = name?.trim();
+      const usefulHint = hint && !normalizeArchiveChatId(stripAccountKey(hint)) ? hint : null;
       const updated = await db.query(
         `UPDATE conversations SET archived = true, updated_at = now()
          WHERE account = $1 AND (id = ANY($2::text[]) OR wa_chat_id = ANY($2::text[]))
@@ -1305,7 +1298,7 @@ export async function applyArchiveSnapshot(
         [account, ids]
       );
       if (existing.rowCount) continue;
-      const normalized = chat.jid.replace(/@s\.whatsapp\.net$/, '@c.us');
+      const normalized = jid.replace(/@s\.whatsapp\.net$/, '@c.us');
       const id = accountKey(normalized);
       const inserted = await db.query(
         `INSERT INTO conversations (id, name, is_group, participant_count, account, archived)
@@ -1326,7 +1319,7 @@ export async function applyArchiveSnapshot(
       created += inserted.rowCount || 0;
     }
     await db.query('COMMIT');
-    return { archived: chats.filter(chat => chat.archived).length, created };
+    return { archived: archivedChats.length, created };
   } catch (error) {
     await db.query('ROLLBACK');
     throw error;

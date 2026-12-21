@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { normalizeArchiveChatId } from './archive-jid';
 import { readArchiveSnapshot, readCurrentArchiveSnapshot } from './archive-snapshot';
 
 function snapshot(version: number, records = 0) {
@@ -9,6 +10,59 @@ function snapshot(version: number, records = 0) {
 function state(version: number, records = 0) {
   return { version, indexValueMap: Object.fromEntries(Array.from({ length: records }, (_, i) => [i, {}])) };
 }
+
+test('normalizes Baileys archive and pin JIDs while rejecting unrelated servers', () => {
+  assert.equal(normalizeArchiveChatId('12345:2@c.us'), '12345@s.whatsapp.net');
+  assert.equal(normalizeArchiveChatId('123456789012345:7@lid'), '123456789012345@lid');
+  assert.equal(normalizeArchiveChatId('123-456@g.us'), '123-456@g.us');
+  assert.equal(normalizeArchiveChatId('123456@newsletter'), null);
+  assert.equal(normalizeArchiveChatId('123456@broadcast'), '123456@broadcast');
+  assert.equal(normalizeArchiveChatId('123456@bot'), '123456@bot');
+  assert.equal(normalizeArchiveChatId('123456@hosted'), null);
+  assert.equal(normalizeArchiveChatId('123456@hosted.lid'), null);
+  assert.equal(normalizeArchiveChatId('status@broadcast'), null);
+  assert.equal(normalizeArchiveChatId('123456@call'), null);
+  assert.equal(normalizeArchiveChatId('personal:123456@lid'), null);
+  assert.equal(normalizeArchiveChatId('123456:bogus@lid'), null);
+  assert.equal(normalizeArchiveChatId('123456@bot\n'), null);
+  assert.equal(normalizeArchiveChatId('not-a-jid'), null);
+});
+
+test('normalizes device-qualified archive and pin records without mixing IDs', async () => {
+  const socket = {
+    query: async () => ({} as any),
+    authState: { keys: { get: async () => ({}) } },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[0];
+  const deps = {
+    extract: async () => ({ regular_low: { snapshot: snapshot(1, 4), patches: [], hasMorePatches: false } }),
+    decode: async () => ({ state: state(1, 4), mutationMap: {
+      pn: { index: ['archive', '12345:2@c.us'], syncAction: { value: { archiveChatAction: { archived: true } } } },
+      lid: { index: ['pin_v1', '123456789012345:7@lid'], syncAction: { value: { pinAction: { pinned: true } } } },
+      bot: { index: ['pin_v1', '123456@bot'], syncAction: { value: { pinAction: { pinned: true } } } },
+      broadcast: { index: ['archive', '123456@broadcast'], syncAction: { value: { archiveChatAction: { archived: false } } } },
+    } }),
+  } as unknown as Parameters<typeof readArchiveSnapshot>[1];
+  const result = await readArchiveSnapshot(socket, deps);
+  assert.deepEqual([...result.states], [['12345@s.whatsapp.net', true], ['123456@broadcast', false]]);
+  assert.deepEqual([...result.pinnedStates], [
+    ['123456789012345@lid', true],
+    ['123456@bot', true],
+  ]);
+});
+
+test('rejects invalid archive and pin JIDs while retaining the integrity gate', async () => {
+  const socket = {
+    query: async () => ({} as any),
+    authState: { keys: { get: async () => ({}) } },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[0];
+  const deps = {
+    extract: async () => ({ regular_low: { snapshot: snapshot(1, 1), patches: [], hasMorePatches: false } }),
+    decode: async () => ({ state: state(1, 1), mutationMap: {
+      invalid: { index: ['pin_v1', '123456@call'], syncAction: { value: { pinAction: { pinned: true } } } },
+    } }),
+  } as unknown as Parameters<typeof readArchiveSnapshot>[1];
+  await assert.rejects(readArchiveSnapshot(socket, deps), /unsupported chat ID/);
+});
 
 test('archive bootstrap requests a read-only snapshot and keeps current archive decisions', async () => {
   let request: any;

@@ -1,4 +1,9 @@
-import { getBinaryNodeChild, getBinaryNodeChildren, type WASocket } from '@whiskeysockets/baileys';
+import {
+  getBinaryNodeChild,
+  getBinaryNodeChildren,
+  type WASocket,
+} from '@whiskeysockets/baileys';
+import { normalizeArchiveChatId } from './archive-jid';
 import {
   decodePatches,
   decodeSyncdPatch,
@@ -267,15 +272,16 @@ async function fetchArchiveSnapshot(
       const isArchive = action != null || type === 'archive' || type === 'unarchive';
       if (!isArchive && type !== 'pin_v1') continue;
       if (jid === 'status@broadcast') continue;
-      if (typeof jid !== 'string' || !/@(?:g\.us|s\.whatsapp\.net|c\.us|lid)$/.test(jid)) {
+      const normalizedJid = normalizeArchiveChatId(jid);
+      if (!normalizedJid) {
         throw incomplete('archive or pin record has an unsupported chat ID');
       }
-      if (typeof action?.archived === 'boolean') states.set(jid, action.archived);
-      else if (type === 'archive' || type === 'unarchive') states.set(jid, type === 'archive');
+      if (typeof action?.archived === 'boolean') states.set(normalizedJid, action.archived);
+      else if (type === 'archive' || type === 'unarchive') states.set(normalizedJid, type === 'archive');
       else if (isArchive) throw incomplete('archive record has no state');
       if (type === 'pin_v1') {
         if (typeof pin?.pinned !== 'boolean') throw incomplete('pin record has no state');
-        pinnedStates.set(jid, pin.pinned);
+        pinnedStates.set(normalizedJid, pin.pinned);
       }
     }
     records += mutations.length;
