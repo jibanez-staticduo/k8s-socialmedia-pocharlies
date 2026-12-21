@@ -233,6 +233,27 @@ test('messaging-history.set links lidPnMappings before applying contacts', async
   }
 });
 
+test('lid-mapping.update preserves push source and never writes it as a saved name', async () => {
+  const { calls, restore } = stubPoolQuery();
+  try {
+    process.env.CONNECTOR_ACCOUNT = 'personal';
+    const { BaileysClient } = await loadClientModule();
+    const client = new BaileysClient('/tmp/socialmedia-lid-mapping-source-test', 'test-key') as any;
+    client.rememberContactName(['12025550123@lid', '34600111222@s.whatsapp.net'], 'Perfil', 'push');
+    const handlers: Record<string, (update: any) => unknown> = {};
+    client.sock = { ev: { on: (event: string, handler: (update: any) => unknown) => { handlers[event] = handler; } } };
+    client.bindSocketEvents(async () => {});
+    await handlers['lid-mapping.update']({ lid: '12025550123@lid', pn: '34600111222@s.whatsapp.net' });
+    const participant = calls.find(call => /INSERT INTO participants/i.test(call.sql));
+    assert.ok(participant);
+    assert.equal(participant.params[2], undefined);
+    assert.equal(participant.params[3], 'Perfil');
+    assert.equal(calls.some(call => /UPDATE participants/i.test(call.sql)), false);
+  } finally {
+    restore();
+  }
+});
+
 test('history contacts persist an emoji saved name for LID and PN aliases within one account', async () => {
   const { calls, restore } = stubPoolQuery();
   try {

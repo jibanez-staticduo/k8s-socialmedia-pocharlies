@@ -65,6 +65,14 @@ function useful(value, id) {
     : null;
 }
 
+function usefulGroupSubject(value, id) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name) return null;
+  const identifier = typeof id === 'string' ? id.trim() : '';
+  const bareIdentifier = identifier.replace(/^[^:]+:/, '');
+  return name === identifier || name === bareIdentifier || JID_SUFFIX.test(name) ? null : name;
+}
+
 /**
  * Resolve a chat title from stored values. Participant names are only a
  * fallback for direct chats; a group must keep its own subject.
@@ -78,9 +86,8 @@ export function resolveChatName({
 }) {
   const identifier = typeof id === 'string' ? id : '';
   const fallbackId = identifier.replace(/^[^:]+:/, '');
-  const candidates = isGroup
-    ? [conversationName, fallbackId]
-    : [conversationName, contactName, pushName, fallbackId];
+  if (isGroup) return usefulGroupSubject(conversationName, identifier) || fallbackId;
+  const candidates = [conversationName, contactName, pushName, fallbackId];
   return candidates.map(value => useful(value, identifier)).find(Boolean) || fallbackId;
 }
 
@@ -261,7 +268,7 @@ CROSS JOIN LATERAL (VALUES (
     WHEN b.raw_name IS NULL OR BTRIM(b.raw_name) = '' OR b.raw_name = b.id
       OR b.raw_name = regexp_replace(b.id, '^[^:]+:', '')
       OR b.raw_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-      OR b.raw_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+      OR (NOT b."isGroup" AND b.raw_name ~ '^\\+?[0-9[:space:]()._-]{6,}$')
     THEN NULL
     ELSE b.raw_name
   END,
@@ -269,7 +276,7 @@ CROSS JOIN LATERAL (VALUES (
     WHEN b.alias_name IS NULL OR BTRIM(b.alias_name) = ''
       OR b.alias_name = ANY(b.alias_ids)
       OR b.alias_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-      OR b.alias_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+      OR (NOT b."isGroup" AND b.alias_name ~ '^\\+?[0-9[:space:]()._-]{6,}$')
     THEN NULL
     ELSE BTRIM(b.alias_name)
   END

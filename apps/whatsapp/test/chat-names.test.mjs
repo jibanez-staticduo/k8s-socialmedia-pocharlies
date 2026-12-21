@@ -68,6 +68,13 @@ test('unknown direct contacts show a phone number without provider suffix', () =
   assert.equal(readableChatName({ id: '123@g.us', name: '123@g.us', isGroup: true }), '123@g.us');
 });
 
+test('numeric group subjects remain visible', () => {
+  assert.equal(
+    resolveChatName({ id: '120363@g.us', isGroup: true, conversationName: '2026-12-21' }),
+    '2026-12-21'
+  );
+});
+
 test('SQL keeps account predicates and joins participant names by scoped id', () => {
   assert.match(CHAT_LIST_SQL, /c\.account = \$1/);
   assert.match(CHAT_LIST_SQL, /m\.account = \$1/);

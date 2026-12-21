@@ -2370,9 +2370,12 @@ export class BaileysClient extends EventEmitter {
       const pn = typeof value.pn === 'string' ? value.pn : '';
       if (!lid || !pn) return;
       this.mergeContactAliases([lid, pn, this.normalizeJid(lid), this.normalizeJid(pn)]);
-      const name = this.contactNameFor(lid, pn);
-      if (name) {
-        void this.applyContactIdentity({ id: lid, phoneNumber: pn, name }).catch(() => {});
+      const record = this.contactNameRecordFor(lid, pn);
+      if (record) {
+        const contact = record.source === 'saved'
+          ? { id: lid, phoneNumber: pn, name: record.name }
+          : { id: lid, phoneNumber: pn, notify: record.name };
+        void this.applyContactIdentity(contact).catch(() => {});
       }
     });
 
@@ -2626,11 +2629,15 @@ export class BaileysClient extends EventEmitter {
   }
 
   private contactNameFor(...ids: string[]): string | undefined {
+    return this.contactNameRecordFor(...ids)?.name;
+  }
+
+  private contactNameRecordFor(...ids: string[]): WhatsAppContactNameRecord | undefined {
     const aliases = this.mergeContactAliases(ids);
     const records = Array.from(aliases)
       .map(alias => this.contactNames.get(alias))
       .filter((record): record is WhatsAppContactNameRecord => !!record);
-    return records.find(record => record.source === 'saved')?.name || records[0]?.name;
+    return records.find(record => record.source === 'saved') || records[0];
   }
 
   private savedContactNameFor(...ids: string[]): string | undefined {
