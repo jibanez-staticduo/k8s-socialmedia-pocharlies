@@ -468,7 +468,8 @@ import {
 import { buildAudioAttachmentsBeforeEmit, StoredMediaInfo } from './audio-attachments';
 import { notifyDashboard as dashboardNotify } from '@mcp-socialmedia/shared';
 
-import { readArchiveSnapshot, readCurrentArchiveSnapshot } from './archive-snapshot';
+import { readCurrentArchiveSnapshot } from './archive-snapshot';
+import { bindStatusAcks } from './status-ack';
 import { enrichArchiveGroupNames } from './archive-group-names';
 
 // WhatsApp Web message status enum → human/dashboard strings.
@@ -1926,6 +1927,7 @@ export class BaileysClient extends EventEmitter {
       });
 
       this.sock = socket;
+      bindStatusAcks(socket, () => this.sock === socket, message => this.logger.warn(message));
       this.bindSocketEvents(saveCreds);
       this.startWatchdog();
     } finally {
@@ -2015,6 +2017,7 @@ export class BaileysClient extends EventEmitter {
     });
 
     sock.ev.on('connection.update', update => {
+      if (this.sock !== sock || this.intentionalDisconnect) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -2041,7 +2044,18 @@ export class BaileysClient extends EventEmitter {
         // archived to the DB, so the dashboard shows the real badges without
         // waiting for new traffic. Fire-and-forget; safe if it fails.
         void this.resyncChatState('connection-open')
-          .then(() => this.syncArchiveSnapshot())
+          .then(async resync => {
+            if (this.sock !== sock || !this.isConnected()) return;
+            if (!resync.ok) {
+              throw new Error('WhatsApp app-state resync incomplete');
+            }
+            const result = await this.syncArchiveSnapshot();
+            if (this.sock === sock && this.isConnected()) {
+              this.logger.info(
+                `Archive snapshot applied (version=${result.version}, records=${result.records})`
+              );
+            }
+          })
           .catch(error => {
             this.logger.warn(
               `Archive snapshot sync failed: ${error instanceof Error ? error.message : String(error)}`
@@ -2067,13 +2081,18 @@ export class BaileysClient extends EventEmitter {
         this.resetPresence();
         this.blocklistCache.clear();
         this.lastDisconnectedAt = new Date();
-        const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
-        const reason = lastDisconnect?.error?.message || `close (${statusCode || 'unknown'})`;
+        const error = lastDisconnect?.error as Boom | undefined;
+        const rawCode = error?.output?.statusCode;
+        const statusCode =
+          rawCode === DisconnectReason.badSession && error?.data?.tag === 'ack'
+            ? DisconnectReason.connectionLost
+            : rawCode;
+        const reason = error?.message || `close (${statusCode || 'unknown'})`;
         this.lastState = `CLOSED:${statusCode || 'unknown'}`;
         this.logger.warn(`WhatsApp socket closed: ${reason}`);
         this.emit('disconnected');
 
-        if (this.intentionalDisconnect) {
+        if (this.sock !== sock || this.intentionalDisconnect) {
           return;
         }
 
@@ -8896,11 +8915,13 @@ export class BaileysClient extends EventEmitter {
   }
 
   async resyncChatState(reason = 'manual'): Promise<{ ok: boolean; error?: string }> {
-    if (!this.sock) return { ok: false, error: 'not connected' };
+    const socket = this.sock;
+    if (!socket) return { ok: false, error: 'not connected' };
     try {
       if (reason === 'connection-open') await this.prepareNctSaltBootstrap();
       this.logger.info(`resyncAppState (${reason})`);
-      await (this.sock as any).resyncAppState(
+      if (socket !== this.sock) return { ok: false, error: 'socket changed' };
+      await socket.resyncAppState(
         ['critical_unblock_low', 'regular_high', 'regular_low', 'regular'],
         false
       );
@@ -8919,7 +8940,10 @@ export class BaileysClient extends EventEmitter {
     pinned: number;
   }> {
     if (!this.sock || !this.isConnected()) throw new Error('Client not connected');
-    const snapshot = await readArchiveSnapshot(this.sock);
+    const snapshot = await readCurrentArchiveSnapshot(
+      this.sock,
+      () => (this.isConnected() ? this.sock : null)
+    );
     return {
       version: snapshot.version,
       records: snapshot.records,
