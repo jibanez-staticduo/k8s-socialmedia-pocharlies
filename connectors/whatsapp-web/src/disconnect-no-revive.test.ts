@@ -8,6 +8,8 @@
 import './test-env';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Boom } from '@hapi/boom';
+import { DisconnectReason } from '@whiskeysockets/baileys';
 import { BaileysClient } from './baileys-client';
 
 function setup() {
@@ -32,6 +34,37 @@ test('close event arriving after disconnect() does not schedule a reconnect', as
   const { c, handlers } = setup();
   await c.disconnect();
   handlers['connection.update']({ connection: 'close', lastDisconnect: undefined });
+  assert.equal(c.reconnectTimer, null);
+});
+
+test('an ack stream close reconnects once and preserves the linked credentials', async () => {
+  const { c, handlers } = setup();
+  let invalidations = 0;
+  c.setSessionInvalidatedHook(() => { invalidations++; });
+  const error = new Boom('Stream Errored (ack)', {
+    statusCode: DisconnectReason.badSession,
+    data: { tag: 'ack', attrs: { class: 'status' } },
+  });
+  handlers['connection.update']({ connection: 'close', lastDisconnect: { error } });
+  const timer = c.reconnectTimer;
+  assert.ok(timer);
+  handlers['connection.update']({ connection: 'close', lastDisconnect: { error } });
+  assert.equal(c.reconnectTimer, timer);
+  assert.equal(c.lastState, `CLOSED:${DisconnectReason.connectionLost}`);
+  assert.equal(invalidations, 0);
+  await c.disconnect();
+});
+
+test('a late logout from a replaced socket cannot change the active connection', () => {
+  const { c, handlers } = setup();
+  c.sock = {};
+  c.ready = true;
+  let invalidations = 0;
+  c.setSessionInvalidatedHook(() => { invalidations++; });
+  const error = new Boom('logged out', { statusCode: DisconnectReason.loggedOut });
+  handlers['connection.update']({ connection: 'close', lastDisconnect: { error } });
+  assert.equal(c.ready, true);
+  assert.equal(invalidations, 0);
   assert.equal(c.reconnectTimer, null);
 });
 

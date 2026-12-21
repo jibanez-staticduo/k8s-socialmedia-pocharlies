@@ -194,8 +194,8 @@ test('a reconnect rejected during PostgreSQL recovery retries until the socket o
     priv(client).bindSocketEvents(async () => {});
   });
   // Avoid running ingest queries when the fake socket opens.
-  t.mock.method(priv(client), 'resyncChatState', async () => {});
-  t.mock.method(priv(client), 'syncArchiveSnapshot', async () => {});
+  t.mock.method(priv(client), 'resyncChatState', async () => ({ ok: true }));
+  t.mock.method(priv(client), 'syncArchiveSnapshot', async () => ({ version: 1, records: 0 }));
   t.mock.method(priv(client), 'subscribePresenceForActiveChats', async () => {});
   t.mock.method(priv(client), 'backfillReconnectWindow', async () => {});
   t.mock.timers.enable({ apis: ['setTimeout'] });
