@@ -8991,7 +8991,10 @@ export class BaileysClient extends EventEmitter {
     const socket = this.sock;
     if (!socket || !this.isConnected()) throw new Error('Client not connected');
     const startedAt = new Date();
-    const snapshot = await readCurrentArchiveSnapshot(socket, () => this.sock);
+    const snapshot = await readCurrentArchiveSnapshot(
+      socket,
+      () => (this.isConnected() ? this.sock : null)
+    );
     if (!this.isConnected()) throw new Error('Client disconnected during archive snapshot');
     const chats = [...snapshot.states].map(([jid, archived]) => {
       const normalized = this.normalizeJid(jid);

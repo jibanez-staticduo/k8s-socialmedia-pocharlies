@@ -200,3 +200,83 @@ test('does not expose app-state key IDs when a snapshot cannot be read', async (
     message: 'Complete WhatsApp archive snapshot is unavailable (missing app-state key)',
   });
 });
+
+test('recovers with a verified full snapshot requested from the saved version', async () => {
+  const requests: any[] = [];
+  const socket = {
+    query: async (node: any) => {
+      requests.push(node);
+      return {} as any;
+    },
+    authState: { keys: {
+      get: async (type: string) =>
+        type === 'app-state-sync-version'
+          ? { regular_low: { version: 42 } }
+          : {},
+    } },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[0];
+  let decodeCalls = 0;
+  const deps = {
+    extract: async () => ({
+      regular_low: { snapshot: snapshot(42), patches: [], hasMorePatches: false },
+    }),
+    decode: async (
+      _name: string, _snapshot: unknown, _key: unknown, _minimum: unknown,
+      verify: boolean, logger: { warn: () => void }
+    ) => {
+      assert.equal(verify, true);
+      decodeCalls += 1;
+      if (decodeCalls === 1) logger.warn();
+      return { state: state(42), mutationMap: {} };
+    },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[1];
+  const result = await readArchiveSnapshot(socket, deps);
+  assert.equal(result.version, 42);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].content[0].content[0].attrs.return_snapshot, 'true');
+  assert.deepEqual(requests[1].content[0].content[0].attrs, {
+    name: 'regular_low', version: '42', return_snapshot: 'true',
+  });
+});
+
+test('refuses retries that omit a full snapshot or end below the rejected version', async () => {
+  const requests: { version: string; return_snapshot: string }[] = [];
+  const socket = {
+    query: async (node: any) => {
+      requests.push(node.content[0].content[0].attrs);
+      return {};
+    },
+    authState: { keys: { get: async () => ({ regular_low: { version: 3 } }) } },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[0];
+  const deps = {
+    extract: async () => ({
+      regular_low: {
+        snapshot: requests.length === 1 ? snapshot(4, 1) : undefined,
+        patches: requests.length > 1 ? [{ version: { version: 1 }, mutations: [] }] : [],
+        hasMorePatches: false,
+      },
+    }),
+    decode: async (
+      _name: string, _snapshot: unknown, _key: unknown, _minimum: unknown,
+      verify: boolean, logger: { warn: () => void }
+    ) => {
+      assert.equal(verify, true);
+      logger.warn();
+      return { state: state(4), mutationMap: {} };
+    },
+    decodePatches: async (
+      _name: string, _patches: unknown, initial: { version: number },
+      _key: unknown, _options: unknown, _minimum: unknown, _logger: unknown, verify: boolean
+    ) => {
+      assert.equal(verify, true);
+      assert.equal(initial.version, 0);
+      return { state: state(1), mutationMap: {} };
+    },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[1];
+  await assert.rejects(readArchiveSnapshot(socket, deps), {
+    message: 'Complete WhatsApp archive snapshot is unavailable (snapshot integrity verification failed at v4, decoded 0 of 1 records; forced snapshot: provider omitted the complete snapshot at the saved version; patches from zero: provider returned an older collection)',
+  });
+  assert.deepEqual(requests.map(({ version, return_snapshot }) => [version, return_snapshot]), [
+    ['0', 'true'], ['3', 'true'], ['0', 'false'],
+  ]);
+});
