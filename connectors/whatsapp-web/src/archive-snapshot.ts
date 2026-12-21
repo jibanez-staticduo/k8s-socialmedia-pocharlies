@@ -1,6 +1,7 @@
 import { getBinaryNodeChild, getBinaryNodeChildren, type WASocket } from '@whiskeysockets/baileys';
 import {
   decodePatches,
+  decodeSyncdPatch,
   decodeSyncdSnapshot,
   extractSyncdPatches,
   isMissingKeyError,
@@ -12,12 +13,14 @@ type SnapshotDeps = {
   extract: typeof extractSyncdPatches;
   decode: typeof decodeSyncdSnapshot;
   decodePatches: typeof decodePatches;
+  decodePatch: typeof decodeSyncdPatch;
 };
 
 const defaultDeps: SnapshotDeps = {
   extract: extractSyncdPatches,
   decode: decodeSyncdSnapshot,
   decodePatches,
+  decodePatch: decodeSyncdPatch,
 };
 
 const collectionName = 'regular_low';
@@ -212,7 +215,7 @@ async function fetchArchiveSnapshot(
     for (const patch of collection.patches) {
       const version = readVersion(patch.version?.version);
       if (version !== state.version + 1) throw incomplete('non-contiguous patch versions');
-      const expectedMutations = patch.mutations?.length ?? 0;
+      const inlineMutations = patch.externalMutations ? undefined : (patch.mutations ?? []);
       const decoded = await deps.decodePatches(
         collectionName,
         [patch],
@@ -233,8 +236,23 @@ async function fetchArchiveSnapshot(
         throw incomplete('patch decoder did not reach the advertised version');
       }
       const patchMutations = Object.values(decoded.mutationMap);
-      if (!patch.externalMutations && patchMutations.length !== expectedMutations) {
-        throw incomplete('patch records were omitted by the decoder');
+      if (inlineMutations && patchMutations.length !== inlineMutations.length) {
+        // The map overwrites repeated action indices. Count the verified
+        // decoder callbacks before deduplication to detect skipped records.
+        let decodedRecords = 0;
+        await deps.decodePatch(
+          { ...patch, mutations: inlineMutations },
+          collectionName,
+          state,
+          getKey,
+          () => {
+            decodedRecords++;
+          },
+          true
+        );
+        if (decodedRecords !== inlineMutations.length) {
+          throw incomplete('patch records were omitted by the decoder');
+        }
       }
       state = decoded.state;
       mutations.push(...patchMutations);

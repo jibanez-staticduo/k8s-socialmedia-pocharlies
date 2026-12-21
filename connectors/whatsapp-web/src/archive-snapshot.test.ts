@@ -167,6 +167,68 @@ test('accepts a complete patch-only response and applies the last archive decisi
   assert.equal(result.states.get('123@g.us'), false);
 });
 
+test('distinguishes duplicate patch indices from omitted records', async () => {
+  let decodedRecords = 2;
+  const mutation = {
+    index: ['archive', '123@g.us'],
+    syncAction: { value: { archiveChatAction: { archived: true } } },
+  };
+  const socket = {
+    query: async () => ({} as any),
+    authState: { keys: { get: async () => ({}) } },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[0];
+  const deps = {
+    extract: async () => ({
+      regular_low: {
+        patches: [{ version: { version: 1 }, mutations: [{}, {}] }],
+        hasMorePatches: false,
+      },
+    }),
+    decodePatches: async () => ({
+      state: state(1),
+      mutationMap: { sameIndex: mutation },
+    }),
+    decodePatch: async (
+      patch: { mutations: unknown[] }, _name: unknown, _state: unknown, _key: unknown,
+      onMutation: (value: typeof mutation) => void, verify: boolean
+    ) => {
+      assert.equal(patch.mutations.length, 2);
+      assert.equal(verify, true);
+      for (let i = 0; i < decodedRecords; i++) onMutation(mutation);
+      return { hash: Buffer.alloc(128), indexValueMap: {} };
+    },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[1];
+  const result = await readArchiveSnapshot(socket, deps);
+  assert.equal(result.version, 1);
+  assert.equal(result.states.get('123@g.us'), true);
+
+  decodedRecords = 1;
+  await assert.rejects(readArchiveSnapshot(socket, deps), /patch records were omitted by the decoder/);
+});
+
+test('rejects patch decoder warnings even when the advertised version was reached', async () => {
+  const socket = {
+    query: async () => ({} as any),
+    authState: { keys: { get: async () => ({}) } },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[0];
+  const deps = {
+    extract: async () => ({
+      regular_low: {
+        patches: [{ version: { version: 1 }, mutations: [{}, {}] }],
+        hasMorePatches: false,
+      },
+    }),
+    decodePatches: async (_name: unknown, _patches: unknown, _state: unknown,
+      _key: unknown, _options: unknown, _minimum: unknown, logger: { warn: () => void },
+      verify: boolean) => {
+      assert.equal(verify, true);
+      logger.warn();
+      return { state: state(1), mutationMap: {} };
+    },
+  } as unknown as Parameters<typeof readArchiveSnapshot>[1];
+  await assert.rejects(readArchiveSnapshot(socket, deps), /patch integrity verification failed at v1/);
+});
+
 test('rejects a partial patch chain even when the final version looks valid', async () => {
   const socket = {
     query: async () => ({} as any),
