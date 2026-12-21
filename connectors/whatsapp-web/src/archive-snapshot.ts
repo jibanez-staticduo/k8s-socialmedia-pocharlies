@@ -1,8 +1,9 @@
-import type { WASocket } from '@whiskeysockets/baileys';
+import { getBinaryNodeChild, getBinaryNodeChildren, type WASocket } from '@whiskeysockets/baileys';
 import {
   decodePatches,
   decodeSyncdSnapshot,
   extractSyncdPatches,
+  isMissingKeyError,
   newLTHashState,
 } from '@whiskeysockets/baileys/lib/Utils/chat-utils.js';
 
@@ -19,6 +20,21 @@ const defaultDeps: SnapshotDeps = {
   decodePatches,
 };
 
+const collectionName = 'regular_low';
+const maxPages = 16;
+
+function incomplete(reason: string): Error {
+  return new Error(`Complete WhatsApp archive snapshot is unavailable (${reason})`);
+}
+
+function readVersion(version: unknown): number {
+  const parsed = Number(version);
+  if (version == null || !Number.isSafeInteger(parsed) || parsed < 0) {
+    throw incomplete('invalid app-state version');
+  }
+  return parsed;
+}
+
 export async function readArchiveSnapshot(
   socket: ArchiveSocket,
   deps: SnapshotDeps = defaultDeps
@@ -28,6 +44,15 @@ export async function readArchiveSnapshot(
   states: Map<string, boolean>;
   pinnedStates: Map<string, boolean>;
 }> {
+  try {
+    return await fetchArchiveSnapshot(socket, deps);
+  } catch (error) {
+    if (isMissingKeyError(error)) throw incomplete('missing app-state key');
+    throw error;
+  }
+}
+
+async function fetchArchiveSnapshot(socket: ArchiveSocket, deps: SnapshotDeps) {
   // A version-zero snapshot reads the current archive state without changing
   // the linked device's saved app-state versions or replaying its events.
   const getKey = async (id: string) =>
@@ -37,14 +62,14 @@ export async function readArchiveSnapshot(
   const pinnedStates = new Map<string, boolean>();
   let records = 0;
   let more = true;
-  let sawSnapshot = false;
-  let decodeWarnings = 0;
   const strictLogger = {
-    warn: () => {
-      decodeWarnings++;
+    trace() {},
+    debug() {},
+    warn() {
+      throw incomplete('app-state integrity verification failed');
     },
   };
-  for (let page = 0; page < 16 && more; page++) {
+  for (let page = 0; page < maxPages && more; page++) {
     const response = await socket.query(
       {
         tag: 'iq',
@@ -57,7 +82,7 @@ export async function readArchiveSnapshot(
               {
                 tag: 'collection',
                 attrs: {
-                  name: 'regular_low',
+                  name: collectionName,
                   version: String(state.version),
                   return_snapshot: page === 0 ? 'true' : 'false',
                 },
@@ -68,33 +93,61 @@ export async function readArchiveSnapshot(
       },
       60_000
     );
-    const collection = (await deps.extract(response, {})).regular_low;
-    if (!collection) throw new Error('Complete WhatsApp archive snapshot is unavailable');
+    const rawCollections = getBinaryNodeChildren(getBinaryNodeChild(response, 'sync'), 'collection')
+      .filter(node => node.attrs.name === collectionName);
+    if (rawCollections.length > 1) throw incomplete('provider returned duplicate collections');
+    const rawCollection = rawCollections[0];
+    if (rawCollection?.attrs.type === 'error' || getBinaryNodeChild(rawCollection, 'error')) {
+      throw incomplete('provider rejected the collection');
+    }
+    const rawPatches = getBinaryNodeChildren(
+      getBinaryNodeChild(rawCollection, 'patches') ?? rawCollection,
+      'patch'
+    );
+    const collection = (await deps.extract(response, {}))[collectionName];
+    if (!collection) throw incomplete('provider omitted the collection');
+    if (rawPatches.length && rawPatches.length !== collection.patches.length) {
+      throw incomplete('provider patch payload was missing');
+    }
+    // Providers can return a delta chain in place of a snapshot. Starting at
+    // zero is safe only when the response proves continuity from patch one.
+    if (page === 0 && !collection.snapshot && !collection.patches.length) {
+      throw incomplete('provider omitted the initial snapshot and patches');
+    }
     const mutations = [];
     if (collection.snapshot) {
-      if (sawSnapshot) throw new Error('Complete WhatsApp archive snapshot is unavailable');
+      if (page !== 0) throw incomplete('snapshot arrived after the first page');
+      const snapshotRecords = collection.snapshot.records;
+      if (!Array.isArray(snapshotRecords)) throw incomplete('snapshot has no record list');
+      const snapshotVersion = readVersion(collection.snapshot.version?.version);
       const decoded = await deps.decode(
-        'regular_low',
+        collectionName,
         collection.snapshot,
         getKey,
         undefined,
         true,
         strictLogger as any
       );
-      state = decoded.state;
-      mutations.push(...Object.values(decoded.mutationMap));
-      sawSnapshot = true;
+      const snapshotMutations = Object.values(decoded.mutationMap);
       if (
-        collection.snapshot.records &&
-        Object.keys(decoded.state.indexValueMap || {}).length !== collection.snapshot.records.length
+        snapshotVersion !== decoded.state.version ||
+        Object.keys(decoded.state.indexValueMap).length !== snapshotRecords.length ||
+        snapshotMutations.length !== snapshotRecords.length
       ) {
-        throw new Error('Complete WhatsApp archive snapshot is unavailable');
+        throw incomplete('snapshot records were omitted by the decoder');
       }
+      state = decoded.state;
+      mutations.push(...snapshotMutations);
     }
-    if (collection.patches.length) {
+    // Validate every advertised patch. The decoder can skip a patch and still
+    // return its version, so comparing only the last version misses gaps.
+    for (const patch of collection.patches) {
+      const version = readVersion(patch.version?.version);
+      if (version !== state.version + 1) throw incomplete('non-contiguous patch versions');
+      const expectedMutations = patch.mutations?.length ?? 0;
       const decoded = await deps.decodePatches(
-        'regular_low',
-        collection.patches,
+        collectionName,
+        [patch],
         state,
         getKey,
         {},
@@ -102,33 +155,41 @@ export async function readArchiveSnapshot(
         strictLogger as any,
         true
       );
-      state = decoded.state;
-      mutations.push(...Object.values(decoded.mutationMap));
-      const finalPatch = collection.patches.at(-1);
-      if (
-        finalPatch?.version?.version != null &&
-        Number(finalPatch.version.version) !== state.version
-      ) {
-        throw new Error('Complete WhatsApp archive snapshot is unavailable');
+      if (decoded.state.version !== version) {
+        throw incomplete('patch decoder did not reach the advertised version');
       }
+      const patchMutations = Object.values(decoded.mutationMap);
+      if (!patch.externalMutations && patchMutations.length !== expectedMutations) {
+        throw incomplete('patch records were omitted by the decoder');
+      }
+      state = decoded.state;
+      mutations.push(...patchMutations);
     }
-    if (decodeWarnings) throw new Error('Complete WhatsApp archive snapshot is unavailable');
+    if (collection.hasMorePatches && page > 0 && !collection.patches.length) {
+      throw incomplete('patch pagination stalled');
+    }
     for (const mutation of mutations) {
       const [type, jid] = mutation.index;
-      if (typeof jid !== 'string' || !/@(?:g\.us|s\.whatsapp\.net|c\.us|lid)$/.test(jid)) continue;
       const action = mutation.syncAction.value?.archiveChatAction;
-      if (action?.archived != null) states.set(jid, action.archived === true);
-      else if (type === 'archive' || type === 'unarchive') states.set(jid, type === 'archive');
       const pin = mutation.syncAction.value?.pinAction;
-      if (type === 'pin_v1' && typeof pin?.pinned === 'boolean') {
+      const isArchive = action != null || type === 'archive' || type === 'unarchive';
+      if (!isArchive && type !== 'pin_v1') continue;
+      if (jid === 'status@broadcast') continue;
+      if (typeof jid !== 'string' || !/@(?:g\.us|s\.whatsapp\.net|c\.us|lid)$/.test(jid)) {
+        throw incomplete('archive or pin record has an unsupported chat ID');
+      }
+      if (typeof action?.archived === 'boolean') states.set(jid, action.archived);
+      else if (type === 'archive' || type === 'unarchive') states.set(jid, type === 'archive');
+      else if (isArchive) throw incomplete('archive record has no state');
+      if (type === 'pin_v1') {
+        if (typeof pin?.pinned !== 'boolean') throw incomplete('pin record has no state');
         pinnedStates.set(jid, pin.pinned);
       }
     }
     records += mutations.length;
     more = collection.hasMorePatches;
   }
-  if (!sawSnapshot || more || decodeWarnings)
-    throw new Error('Complete WhatsApp archive snapshot is unavailable');
+  if (more) throw incomplete('patch page limit exceeded');
   return { version: state.version, records, states, pinnedStates };
 }
 
@@ -138,7 +199,6 @@ export async function readCurrentArchiveSnapshot(
   deps: SnapshotDeps = defaultDeps
 ): ReturnType<typeof readArchiveSnapshot> {
   const snapshot = await readArchiveSnapshot(socket, deps);
-  if (currentSocket() !== socket)
-    throw new Error('WhatsApp socket changed during archive snapshot');
+  if (currentSocket() !== socket) throw new Error('WhatsApp socket changed during archive snapshot');
   return snapshot;
 }
