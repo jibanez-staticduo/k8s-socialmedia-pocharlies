@@ -30,14 +30,15 @@ test('pin snapshot writes only the connector account and protects newer state', 
   try {
     const startedAt = new Date('2026-09-28T08:00:00Z');
     assert.equal(await applyPinnedChatSnapshot(new Map([
-      ['123@g.us', true], ['456@g.us', false],
-    ]), startedAt), 2);
+      ['123-456@g.us', true], ['456@g.us', false], ['321@bot', true],
+    ]), startedAt), 3);
     assert.equal(calls[0].sql, 'BEGIN');
     assert.equal(calls.at(-1)?.sql, 'COMMIT');
     const writes = calls.filter(call => call.sql.includes('INSERT INTO whatsapp_chat_state'));
     assert.deepEqual(writes.map(call => call.params), [
-      ['professional', 'professional:123@g.us', true, startedAt],
+      ['professional', 'professional:123-456@g.us', true, startedAt],
       ['professional', 'professional:456@g.us', false, startedAt],
+      ['professional', 'professional:321@bot', true, startedAt],
     ]);
     assert(writes.every(call => call.sql.includes('updated_at <= $4')));
   } finally {

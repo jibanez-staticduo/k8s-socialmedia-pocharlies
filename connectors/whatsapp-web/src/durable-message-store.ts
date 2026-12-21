@@ -1,4 +1,5 @@
 import { MissingTableBackoff } from './missing-table-backoff';
+import { normalizeArchiveChatId } from './archive-jid';
 import { describeError } from './error-text';
 import { inTransaction } from './db-transaction';
 import type { Pool } from 'pg';
@@ -561,10 +562,11 @@ export async function applyPinnedChatSnapshot(
   const account = connectorAccount();
   const resolved = new Map<string, boolean>();
   for (const [jid, pinned] of states) {
-    if (!/^\d+(?:\.\d+)?@(?:g\.us|c\.us|s\.whatsapp\.net|lid)$/.test(jid)) {
+    const normalized = normalizeArchiveChatId(jid);
+    if (!normalized) {
       throw new Error('Invalid pin snapshot chat');
     }
-    const chatId = accountKey(await canonicalConversationId(storageConversationId(jid)));
+    const chatId = accountKey(await canonicalConversationId(storageConversationId(normalized)));
     if (resolved.has(chatId) && resolved.get(chatId) !== pinned) {
       throw new Error('Conflicting pin snapshot aliases');
     }

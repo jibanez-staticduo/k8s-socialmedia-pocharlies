@@ -20,9 +20,10 @@ test('archive snapshot scopes updates, resolves aliases and creates missing grou
     const result = await applyArchiveSnapshot([
       { jid: '123@s.whatsapp.net', aliases: ['456@lid'], archived: true, name: 'Persona' },
       { jid: '789@g.us', archived: true, name: 'Grupo' },
+      { jid: '321@broadcast', archived: true },
       { jid: '111@s.whatsapp.net', archived: false },
     ], new Date('2026-09-23T10:00:00Z'));
-    assert.equal(result.archived, 2);
+    assert.equal(result.archived, 3);
     assert.equal(calls[0].sql, 'BEGIN');
     assert.equal(calls.at(-1)?.sql, 'COMMIT');
     assert.equal(released, true);
@@ -38,7 +39,9 @@ test('archive snapshot scopes updates, resolves aliases and creates missing grou
     ]);
     assert.match(update.sql, /wa_chat_id = ANY/);
     const inserts = calls.filter(c => c.sql.includes('INSERT INTO conversations'));
-    assert.deepEqual(inserts.map(c => c.params[0]), ['professional:123@c.us', 'professional:789@g.us']);
+    assert.deepEqual(inserts.map(c => c.params[0]), [
+      'professional:123@c.us', 'professional:789@g.us', 'professional:321@broadcast',
+    ]);
     assert.equal(inserts[1].params[5], true);
     assert.equal(inserts[0].params[5], false);
   } finally {
