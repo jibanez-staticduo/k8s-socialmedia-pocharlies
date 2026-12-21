@@ -1442,7 +1442,8 @@ export function isWhatsAppJidLikeName(
   return (
     name === id ||
     (!!bareId && name === bareId) ||
-    /@(lid|c\.us|s\.whatsapp\.net|g\.us|broadcast|newsletter)$/.test(name)
+    /@(lid|c\.us|s\.whatsapp\.net|g\.us|broadcast|newsletter)$/.test(name) ||
+    /^\+?[\d\s()._-]{6,}$/.test(name)
   );
 }
 
@@ -2173,7 +2174,19 @@ export class BaileysClient extends EventEmitter {
       // Own on-demand replies are receipt-only, including when the ordinary
       // history ingest gate is closed. Their other messages stay untouched.
       if (await this.receiptHistoryRecovery.consume(update)) return;
-      const { chats, contacts, messages, isLatest, syncType } = update;
+      const { chats, contacts, messages, isLatest, syncType, lidPnMappings } = update;
+      // History sync can carry the PN/LID pair separately from the contact
+      // record. Link it before applying names so a push name or saved name
+      // received under either address reaches both aliases.
+      for (const mapping of lidPnMappings || []) {
+        if (typeof mapping?.lid !== 'string' || typeof mapping?.pn !== 'string') continue;
+        this.mergeContactAliases([
+          mapping.lid,
+          mapping.pn,
+          this.normalizeJid(mapping.lid),
+          this.normalizeJid(mapping.pn),
+        ]);
+      }
       // The patched Baileys carries HistorySync field 19 (NCT salt) here. It is
       // logged before the ingest gate: the INITIAL_BOOTSTRAP of a pairing
       // brings it even when message history is not ingested.
@@ -2350,6 +2363,20 @@ export class BaileysClient extends EventEmitter {
     });
     sock.ev.on('contacts.update' as any, (contacts: unknown[]) => {
       for (const contact of contacts || []) this.applyContactIdentity(contact);
+    });
+    sock.ev.on('lid-mapping.update' as any, (mapping: unknown) => {
+      const value = (mapping && typeof mapping === 'object' ? mapping : {}) as Record<string, unknown>;
+      const lid = typeof value.lid === 'string' ? value.lid : '';
+      const pn = typeof value.pn === 'string' ? value.pn : '';
+      if (!lid || !pn) return;
+      this.mergeContactAliases([lid, pn, this.normalizeJid(lid), this.normalizeJid(pn)]);
+      const record = this.contactNameRecordFor(lid, pn);
+      if (record) {
+        const contact = record.source === 'saved'
+          ? { id: lid, phoneNumber: pn, name: record.name }
+          : { id: lid, phoneNumber: pn, notify: record.name };
+        void this.applyContactIdentity(contact).catch(() => {});
+      }
     });
 
     // Presence updates → typing indicator. Payload shape:
@@ -2602,11 +2629,15 @@ export class BaileysClient extends EventEmitter {
   }
 
   private contactNameFor(...ids: string[]): string | undefined {
+    return this.contactNameRecordFor(...ids)?.name;
+  }
+
+  private contactNameRecordFor(...ids: string[]): WhatsAppContactNameRecord | undefined {
     const aliases = this.mergeContactAliases(ids);
     const records = Array.from(aliases)
       .map(alias => this.contactNames.get(alias))
       .filter((record): record is WhatsAppContactNameRecord => !!record);
-    return records.find(record => record.source === 'saved')?.name || records[0]?.name;
+    return records.find(record => record.source === 'saved') || records[0];
   }
 
   private savedContactNameFor(...ids: string[]): string | undefined {
