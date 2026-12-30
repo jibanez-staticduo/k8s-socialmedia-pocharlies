@@ -46,7 +46,7 @@ INSERT INTO whatsapp_contacts (account, jid, name, updated_at) VALUES
   ('alpha', '108@g.us', 'Ignored group contact', '2026-01-01'),
   ('beta', '12025550101@c.us', 'Other account contact', '2026-01-01');
 INSERT INTO participants VALUES
-  ('qa:103@lid', 'alpha', '103@lid', 'Participant label'),
+  ('qa:103@lid', 'alpha', '+1∙∙∙∙∙∙∙∙03', 'Participant label'),
   ('qa:103@lid', 'beta', 'Other account participant', NULL);
 INSERT INTO messages (id, account, conversation_id, sender_wa_id, content, wa_timestamp) VALUES
   (1,'alpha','qa:103@lid','qa:103@lid','Fixture preview','2026-02-02'),

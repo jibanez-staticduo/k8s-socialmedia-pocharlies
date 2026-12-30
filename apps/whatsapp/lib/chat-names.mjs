@@ -272,7 +272,16 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) sc ON true
 LEFT JOIN LATERAL (
-  SELECT BTRIM(p.name) AS name, BTRIM(p.push_name) AS push_name
+  SELECT CASE
+           WHEN BTRIM(p.name) ~ ${PHONE_PLACEHOLDER_SQL}
+             OR BTRIM(p.name) ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us)$'
+           THEN NULL ELSE BTRIM(p.name)
+         END AS name,
+         CASE
+           WHEN BTRIM(p.push_name) ~ ${PHONE_PLACEHOLDER_SQL}
+             OR BTRIM(p.push_name) ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us)$'
+           THEN NULL ELSE BTRIM(p.push_name)
+         END AS push_name
   FROM participants p
   WHERE NOT b."isGroup" AND p.account = $1
     AND p.id = ANY(ARRAY[
