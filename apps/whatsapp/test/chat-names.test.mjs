@@ -60,6 +60,20 @@ test('outbound messages do not borrow the operator name', () => {
   );
 });
 
+test('group message senders ignore masked participant names and use pushName', () => {
+  const senderId = '88905923739738@lid';
+  assert.equal(isJidPlaceholder('+34∙∙∙∙∙∙∙86', senderId), true);
+  assert.equal(
+    resolveMessageSenderName({
+      senderName: '+34∙∙∙∙∙∙∙86',
+      senderPushName: 'Ricard Clau',
+      senderId,
+    }),
+    'Ricard Clau'
+  );
+  assert.match(MESSAGE_LIST_SQL, /BTRIM\(p\.name\) ~/);
+});
+
 test('unknown direct contacts show a phone number without provider suffix', () => {
   assert.equal(isJidPlaceholder('+34600123456', 'personal:34600123456@c.us'), true);
   assert.equal(isJidPlaceholder('34 600 123 456', 'personal:34600123456@c.us'), true);
