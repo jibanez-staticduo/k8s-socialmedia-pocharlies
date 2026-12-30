@@ -27,6 +27,8 @@ test('sidebar search matches the displayed title across all scoped chats before 
   assert.deepEqual(await findIds('archived resume', { archived: true }), ['qa:104@lid']);
   assert.deepEqual(await findIds('fixture room', { limit: 2 }), first.chats.filter(chat => chat.name.startsWith('Fixture room')).slice(0, 2).map(chat => chat.id));
   assert.deepEqual(await findIds('participant label'), ['qa:103@lid']);
+  assert.equal((await read({q:'12025550103'})).chats[0].name, 'Participant label');
+  assert.equal((await read({q:'2026-12-21'})).chats[0].name, '2026-12-21');
   assert.deepEqual(await findIds('ignored group contact'), []);
   assert.deepEqual(await findIds('superseded label'), []);
   assert.deepEqual(await findIds('old alias label'), ['qa:101@lid']);

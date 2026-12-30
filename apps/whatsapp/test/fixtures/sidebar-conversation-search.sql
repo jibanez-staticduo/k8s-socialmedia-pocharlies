@@ -27,20 +27,21 @@ INSERT INTO conversations (id, account, name, wa_chat_id, is_group, archived) VA
   ('qa:101@lid', 'alpha', '101@lid', 'qa:12025550101@s.whatsapp.net', false, false),
   ('qa:12025550101@c.us', 'alpha', 'Old alias label', NULL, false, false),
   ('qa:102@lid', 'alpha', 'Old raw label', '102@lid', false, false),
-  ('qa:103@lid', 'alpha', '103@lid', '103@lid', false, false),
+  ('qa:103@lid', 'alpha', '+1∙∙∙∙∙∙∙∙03', 'qa:12025550103@s.whatsapp.net', false, false),
   ('qa:104@lid', 'alpha', '104@lid', '104@lid', false, true),
   ('qa:12025550105@c.us', 'alpha', '12025550105@c.us', NULL, false, false),
   ('qa:legacy-direct', 'alpha', 'legacy-direct', '12025550109@s.whatsapp.net', false, false),
   ('qa:106@lid', 'alpha', '106@lid', 'qa:12025550106@s.whatsapp.net', false, false),
   ('qa:107@lid', 'alpha', '107@lid', 'qa:12025550106@s.whatsapp.net', false, false),
   ('qa:12025550106@c.us', 'alpha', 'Ambiguous alias label', NULL, false, false),
-  ('qa:108@g.us', 'alpha', '108@g.us', '108@g.us', true, false),
+  ('qa:108@g.us', 'alpha', '2026-12-21', '108@g.us', true, false),
   ('qa:101@lid', 'beta', '101@lid', 'qa:12025550101@s.whatsapp.net', false, false),
   ('qa:103@lid', 'beta', '103@lid', '103@lid', false, false);
 INSERT INTO whatsapp_contacts (account, jid, name, updated_at) VALUES
   ('alpha', '101@lid', 'Superseded label', '2025-01-01'),
   ('alpha', '12025550101@c.us', '  Álbum Fíxture  ', '2026-01-01'),
   ('alpha', '102@lid', 'Literal 50%_ \ Marker', '2026-01-01'),
+  ('alpha', '103@lid', '+1∙∙∙∙∙∙∙∙03', '2026-01-01'),
   ('alpha', '104@lid', U&'Archived re\0301sume\0301', '2026-01-01'),
   ('alpha', '108@g.us', 'Ignored group contact', '2026-01-01'),
   ('beta', '12025550101@c.us', 'Other account contact', '2026-01-01');

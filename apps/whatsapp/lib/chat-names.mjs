@@ -1,6 +1,9 @@
 import { WHATSAPP_CONVERSATION_SQL } from './conversation-scope.mjs';
 
 const JID_SUFFIX = /@(lid|c\.us|s\.whatsapp\.net|g\.us|broadcast|newsletter)$/;
+const PHONE_PLACEHOLDER = /^\+?[\d\s()._*∙•·…-]{6,}$/u;
+const PHONE_MASK = /[*∙•·…]/u;
+const PHONE_PLACEHOLDER_SQL = "'^[+]?[0-9[:space:]()._*∙•·…-]{6,}$'";
 export const MESSAGE_VISIBLE_SQL = "m.message_type NOT IN ('SENDERKEYDISTRIBUTIONMESSAGE', 'MESSAGECONTEXTINFO', 'POLL_VOTE', 'POLL_RESULT', 'POLLUPDATEMESSAGE', 'ENCEVENTRESPONSEMESSAGE', 'ENCREACTIONMESSAGE', 'REACTION', 'MESSAGEHISTORYNOTICE', 'MESSAGEHISTORYBUNDLE', 'KEEPINCHATMESSAGE', 'ALBUMMESSAGE', 'PROTOCOLMESSAGE') AND m.conversation_id !~ '@newsletter$' AND m.conversation_id !~ '(^|:)status@broadcast$'";
 // Remote revocation keeps captured content; only an explicit local deletion hides it.
 export const MESSAGE_RETAINED_SQL = "(m.metadata->>'deleted_for_me') IS DISTINCT FROM 'true'";
@@ -50,13 +53,13 @@ LEFT JOIN participants reply_sender
   ON reply_sender.id = reply.sender_wa_id AND reply_sender.account = m.account`;
 
 /** A database value is a placeholder when it is just a provider identifier. */
-export function isJidPlaceholder(value, id = '') {
+export function isJidPlaceholder(value, id = '', { allowPhone = false } = {}) {
   const name = typeof value === 'string' ? value.trim() : '';
   if (!name) return true;
   const identifier = typeof id === 'string' ? id.trim() : '';
   const bareIdentifier = identifier.replace(/^[^:]+:/, '');
   return name === identifier || name === bareIdentifier || JID_SUFFIX.test(name)
-    || /^\+?[\d\s()._-]{6,}$/.test(name);
+    || (!allowPhone && PHONE_PLACEHOLDER.test(name));
 }
 
 function useful(value, id) {
@@ -99,6 +102,10 @@ export function resolveMessageSenderName({ fromMe = false, senderName, senderPus
 
 export function readableChatName(chat) {
   if (chat.isGroup || !isJidPlaceholder(chat.name, chat.id)) return chat.name;
+  if (chat.contactName && !isJidPlaceholder(chat.contactName, chat.id)) return chat.contactName;
+  if (chat.pushName && !isJidPlaceholder(chat.pushName, chat.id)) return chat.pushName;
+  const name = typeof chat.name === 'string' ? chat.name.trim() : '';
+  if (PHONE_PLACEHOLDER.test(name) && PHONE_MASK.test(name)) return name;
   for (const id of [chat.waChatId, chat.id]) {
     const bare = String(id || '').replace(/^[^:]+:/, '');
     const match = bare.match(/^(\d{6,15})@(?:c\.us|s\.whatsapp\.net)$/);
@@ -228,7 +235,7 @@ function chatListSearchWhere(param) {
     BTRIM(title.name) = BTRIM(b.id)
     OR BTRIM(title.name) = regexp_replace(BTRIM(b.id), '^[^:]+:', '')
     OR BTRIM(title.name) ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-    OR BTRIM(title.name) ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+    OR BTRIM(title.name) ~ ${PHONE_PLACEHOLDER_SQL}
   ) THEN '+' || COALESCE(${phone('b."waChatId"')}, ${phone('b.id')}) END`;
   const fields = ['b.raw_name', 'b.id', 'b."waChatId"', 'b.alias_name', 'title.name', visiblePhone];
   return `CROSS JOIN (SELECT ${fold(`${param}::text`)} AS needle) search
@@ -240,7 +247,7 @@ WHERE search.needle <> '' AND (${fields.map(field => `strpos(${fold(field)}, sea
 // if the chat has no saved, raw, or alias title.
 export function chatListDecorated(inner, { searchParam, limitParam } = {}) {
   return `SELECT b.id, b."waChatId",
-     title.name,
+     title.name, pc.name AS "contactName", pc.push_name AS "pushName",
      b.preview, b."previewType", b.unread, b."isGroup", b.archived,
      b."avatarUrl", b.timestamp, b."_sortTimestamp", b."fromMe"
    FROM (${inner}) b
@@ -259,16 +266,31 @@ LEFT JOIN LATERAL (
     ])
     AND wc.name IS NOT NULL AND BTRIM(wc.name) <> ''
     AND BTRIM(wc.name) !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us)$'
+    AND BTRIM(wc.name) !~ ${PHONE_PLACEHOLDER_SQL}
   ORDER BY wc.updated_at DESC NULLS LAST,
            (wc.jid = regexp_replace(b.id, '^[^:]+:', '')) DESC
   LIMIT 1
 ) sc ON true
+LEFT JOIN LATERAL (
+  SELECT BTRIM(p.name) AS name, BTRIM(p.push_name) AS push_name
+  FROM participants p
+  WHERE NOT b."isGroup" AND p.account = $1
+    AND p.id = ANY(ARRAY[
+      regexp_replace(b.id, '^[^:]+:', ''),
+      regexp_replace(b."waChatId", '^[^:]+:', ''),
+      regexp_replace(regexp_replace(b."waChatId", '^[^:]+:', ''), '@c\\.us$', '@s.whatsapp.net'),
+      regexp_replace(regexp_replace(b."waChatId", '^[^:]+:', ''), '@s\\.whatsapp\\.net$', '@c.us')
+    ])
+    AND (p.name IS NOT NULL OR p.push_name IS NOT NULL)
+  ORDER BY (p.name IS NULL OR BTRIM(p.name) = '') ASC, p.id
+  LIMIT 1
+) pc ON true
 CROSS JOIN LATERAL (VALUES (
   CASE
     WHEN b.raw_name IS NULL OR BTRIM(b.raw_name) = '' OR b.raw_name = b.id
       OR b.raw_name = regexp_replace(b.id, '^[^:]+:', '')
       OR b.raw_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-      OR (NOT b."isGroup" AND b.raw_name ~ '^\\+?[0-9[:space:]()._-]{6,}$')
+      OR (NOT b."isGroup" AND BTRIM(b.raw_name) ~ ${PHONE_PLACEHOLDER_SQL})
     THEN NULL
     ELSE b.raw_name
   END,
@@ -276,7 +298,7 @@ CROSS JOIN LATERAL (VALUES (
     WHEN b.alias_name IS NULL OR BTRIM(b.alias_name) = ''
       OR b.alias_name = ANY(b.alias_ids)
       OR b.alias_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-      OR (NOT b."isGroup" AND b.alias_name ~ '^\\+?[0-9[:space:]()._-]{6,}$')
+      OR BTRIM(b.alias_name) ~ ${PHONE_PLACEHOLDER_SQL}
     THEN NULL
     ELSE BTRIM(b.alias_name)
   END
@@ -293,9 +315,11 @@ LEFT JOIN LATERAL (
     -- (medido 20-10: 9,7 s por listado → statement_timeout 57014).
     (SELECT recent.sender_wa_id AS sender_id, p.name AS sender_name, p.push_name,
             ((p.name IS NOT NULL AND BTRIM(p.name) <> ''
-              AND p.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$')
+              AND p.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+              AND BTRIM(p.name) !~ ${PHONE_PLACEHOLDER_SQL})
             OR (p.push_name IS NOT NULL AND BTRIM(p.push_name) <> ''
-              AND p.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$')) AS name_quality,
+              AND p.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+              AND BTRIM(p.push_name) !~ ${PHONE_PLACEHOLDER_SQL})) AS name_quality,
             recent.wa_timestamp
      FROM (
        SELECT m.sender_wa_id, m.account, m.wa_timestamp
@@ -312,14 +336,16 @@ LEFT JOIN LATERAL (
      LEFT JOIN participants p
        ON p.id = recent.sender_wa_id
       AND p.account = recent.account
-     ORDER BY name_quality DESC, recent.wa_timestamp DESC
+     ORDER BY name_quality DESC NULLS LAST, recent.wa_timestamp DESC
      LIMIT 1)
     UNION ALL
     (SELECT recent.sender_wa_id AS sender_id, p.name AS sender_name, p.push_name,
             ((p.name IS NOT NULL AND BTRIM(p.name) <> ''
-              AND p.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$')
+              AND p.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+              AND BTRIM(p.name) !~ ${PHONE_PLACEHOLDER_SQL})
             OR (p.push_name IS NOT NULL AND BTRIM(p.push_name) <> ''
-              AND p.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$')) AS name_quality,
+              AND p.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+              AND BTRIM(p.push_name) !~ ${PHONE_PLACEHOLDER_SQL})) AS name_quality,
             recent.wa_timestamp
      FROM unnest(COALESCE(b.alias_ids, ARRAY[]::text[])) AS aid(id)
      JOIN LATERAL (
@@ -337,24 +363,24 @@ LEFT JOIN LATERAL (
      LEFT JOIN participants p
        ON p.id = recent.sender_wa_id
       AND p.account = recent.account
-     ORDER BY name_quality DESC, recent.wa_timestamp DESC
+     ORDER BY name_quality DESC NULLS LAST, recent.wa_timestamp DESC
      LIMIT 1)
   ) v
   WHERE NOT b."isGroup"
     AND sc.name IS NULL AND stored.raw_title IS NULL AND stored.alias_title IS NULL
-  ORDER BY v.name_quality DESC, v.wa_timestamp DESC
+  ORDER BY v.name_quality DESC NULLS LAST, v.wa_timestamp DESC
   LIMIT 1
 ) inbound ON true
 CROSS JOIN LATERAL (VALUES (
   CASE WHEN b."isGroup" THEN COALESCE(stored.raw_title, regexp_replace(b.id, '^[^:]+:', ''))
-    ELSE COALESCE(sc.name, stored.raw_title, stored.alias_title,
+    ELSE COALESCE(sc.name, pc.name, pc.push_name, stored.raw_title, stored.alias_title,
          CASE
            WHEN inbound.sender_name IS NULL
              OR BTRIM(inbound.sender_name) = ''
              OR inbound.sender_name = inbound.sender_id
              OR inbound.sender_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
              OR inbound.sender_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-             OR inbound.sender_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+             OR BTRIM(inbound.sender_name) ~ ${PHONE_PLACEHOLDER_SQL}
            THEN NULL
            ELSE BTRIM(inbound.sender_name)
          END,
@@ -364,17 +390,13 @@ CROSS JOIN LATERAL (VALUES (
              OR inbound.push_name = inbound.sender_id
              OR inbound.push_name = regexp_replace(inbound.sender_id, '^[^:]+:', '')
              OR inbound.push_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
-             OR inbound.push_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+             OR BTRIM(inbound.push_name) ~ ${PHONE_PLACEHOLDER_SQL}
            THEN NULL
            ELSE BTRIM(inbound.push_name)
          END,
          CASE
-           WHEN b.raw_name ~ '^\\+?[0-9[:space:]()._-]{6,}$'
+           WHEN BTRIM(b.raw_name) ~ ${PHONE_PLACEHOLDER_SQL}
              THEN BTRIM(b.raw_name)
-           WHEN b."waChatId" ~ '(?:^|:)[0-9]{6,15}@(c\\.us|s\\.whatsapp\\.net)$'
-             THEN '+' || substring(b."waChatId" FROM '(?:^|:)([0-9]{6,15})@')
-           WHEN b.id ~ '(?:^|:)[0-9]{6,15}@(c\\.us|s\\.whatsapp\\.net)$'
-             THEN '+' || substring(b.id FROM '(?:^|:)([0-9]{6,15})@')
            ELSE regexp_replace(b.id, '^[^:]+:', '')
          END)
   END

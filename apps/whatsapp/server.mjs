@@ -440,7 +440,18 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
     const rows = await query(
       `SELECT id, name, wa_chat_id, COALESCE(is_group, false) AS is_group,
               COALESCE(archived, false) AS archived, COALESCE(unread_count, 0) AS unread,
-              avatar_url
+              avatar_url,
+              (SELECT COALESCE(NULLIF(BTRIM(wc.name), ''), NULLIF(BTRIM(wc.push_name), ''))
+                 FROM whatsapp_contacts wc
+                WHERE wc.account=$1 AND wc.jid=ANY(ARRAY[
+                  c.id, c.wa_chat_id,
+                  regexp_replace(c.id, '^' || $1 || ':', ''),
+                  regexp_replace(c.wa_chat_id, '^' || $1 || ':', '')
+                ])
+                  AND (wc.name IS NOT NULL OR wc.push_name IS NOT NULL)
+                  AND BTRIM(COALESCE(wc.name, wc.push_name)) !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us)$'
+                ORDER BY (wc.name IS NULL OR BTRIM(wc.name) = '') ASC, wc.updated_at DESC NULLS LAST
+                LIMIT 1) AS contact_name
          FROM conversations c
         WHERE account=$1 AND c.id=$2 AND ${WHATSAPP_CONVERSATION_SQL}`,
       [account.accountId, id]
@@ -1969,12 +1980,13 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
           id: conversation.id,
           isGroup: conversation.is_group === true,
           name: conversation.name,
+          contactName: conversation.contact_name,
           waChatId: conversation.wa_chat_id,
         });
         const result = {
           account: a.accountId,
           chat: conversation.id,
-          name: isJidPlaceholder(displayName, conversation.id) ? null : displayName,
+          name: isJidPlaceholder(displayName, conversation.id, { allowPhone: true }) ? null : displayName,
           isGroup: conversation.is_group === true,
           archived: conversation.archived === true,
           unread: Number(conversation.unread || 0),

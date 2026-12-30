@@ -441,6 +441,12 @@ $('chats').addEventListener('scroll', () => {
   });
 });
 function renderChats() {
+  const selected = state.chat && state.chats.find(chat => chat.id === state.chat);
+  if (selected && selected.name !== state.selectedChat?.name) {
+    state.selectedChat = selected;
+    $('chat-title').textContent = selected.name || selected.id;
+    setAgentContext(selected);
+  }
   // QA #89/#97: «Destacados» es una vista de mensajes, no de chats.
   if (featureUI?.isFeatureView?.() === 'starred') { virtualChats = null; virtualRange = null; $('chat-status').textContent = ''; void featureUI.starredView?.($('chats')); return; }
   const archivedView = featureUI?.isFeatureView?.() === 'archived';
