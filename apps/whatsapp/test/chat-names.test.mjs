@@ -68,6 +68,13 @@ test('unknown direct contacts show a phone number without provider suffix', () =
   assert.equal(readableChatName({ id: '123@g.us', name: '123@g.us', isGroup: true }), '123@g.us');
 });
 
+test('masked numbers are placeholders but remain masked when displayed as a fallback', () => {
+  assert.equal(isJidPlaceholder('+34600123456', '34600123456@c.us'), true);
+  assert.equal(isJidPlaceholder('+34600123456', '34600123456@c.us', { allowPhone: true }), false);
+  assert.equal(isJidPlaceholder('+34∙∙∙∙∙∙∙56', '42@lid'), true);
+  assert.equal(readableChatName({id:'42@lid', waChatId:'34600123456@c.us', name:'+34∙∙∙∙∙∙∙56'}), '+34∙∙∙∙∙∙∙56');
+});
+
 test('numeric group subjects remain visible', () => {
   assert.equal(
     resolveChatName({ id: '120363@g.us', isGroup: true, conversationName: '2026-12-21' }),

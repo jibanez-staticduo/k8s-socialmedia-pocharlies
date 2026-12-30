@@ -61,6 +61,19 @@ try {
   assert.equal(await page.locator('#chat-title').textContent(), 'Álbum Fíxture');
   await input.press('Escape');
   await count('groups', 'Grupos: 121');
+  for (const [needle, id, label] of [
+    ['12025550103', 'qa:103@lid', 'Participant label'],
+    ['2026-12-21', 'qa:108@g.us', '2026-12-21'],
+    ['+12025550105', 'qa:12025550105@c.us', '+12025550105'],
+  ]) {
+    const result = await search(needle);
+    assert.equal(result.find(item => item.id === id)?.name, label);
+    const row = page.locator(`#chats .chat-item[data-chat-id="${id}"]`);
+    assert.equal(await row.locator('.chat-name').innerText(), label);
+    await row.click();
+    assert.equal(await page.locator('#chat-title').textContent(), label);
+  }
+  await input.press('Escape');
   await page.getByRole('button', { name: 'Cuenta de WhatsApp: Fixture B', exact: true }).click();
   await count('all', 'Todos: 2');
   assert.deepEqual(await search('album fixture'), []);
