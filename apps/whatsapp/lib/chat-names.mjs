@@ -3,7 +3,7 @@ import { WHATSAPP_CONVERSATION_SQL } from './conversation-scope.mjs';
 const JID_SUFFIX = /@(lid|c\.us|s\.whatsapp\.net|g\.us|broadcast|newsletter)$/;
 const PHONE_PLACEHOLDER = /^\+?[\d\s()._*∙•·…-]{6,}$/u;
 const PHONE_MASK = /[*∙•·…]/u;
-const PHONE_PLACEHOLDER_SQL = "'^[+]?[0-9[:space:]()._*∙•·…-]{6,}$'";
+export const PHONE_PLACEHOLDER_SQL = "'^[+]?[0-9[:space:]()._*∙•·…-]{6,}$'";
 export const MESSAGE_VISIBLE_SQL = "m.message_type NOT IN ('SENDERKEYDISTRIBUTIONMESSAGE', 'MESSAGECONTEXTINFO', 'POLL_VOTE', 'POLL_RESULT', 'POLLUPDATEMESSAGE', 'ENCEVENTRESPONSEMESSAGE', 'ENCREACTIONMESSAGE', 'REACTION', 'MESSAGEHISTORYNOTICE', 'MESSAGEHISTORYBUNDLE', 'KEEPINCHATMESSAGE', 'ALBUMMESSAGE', 'PROTOCOLMESSAGE') AND m.conversation_id !~ '@newsletter$' AND m.conversation_id !~ '(^|:)status@broadcast$'";
 // Remote revocation keeps captured content; only an explicit local deletion hides it.
 export const MESSAGE_RETAINED_SQL = "(m.metadata->>'deleted_for_me') IS DISTINCT FROM 'true'";
@@ -15,9 +15,11 @@ export const MESSAGE_REPLY_SELECT_SQL = `
             ELSE COALESCE(
               CASE WHEN reply_sender.name IS NOT NULL AND BTRIM(reply_sender.name) <> ''
                 AND reply_sender.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us)$'
+                AND BTRIM(reply_sender.name) !~ ${PHONE_PLACEHOLDER_SQL}
                 AND reply_sender.name <> reply_sender.id THEN BTRIM(reply_sender.name) END,
               CASE WHEN reply_sender.push_name IS NOT NULL AND BTRIM(reply_sender.push_name) <> ''
                 AND reply_sender.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us)$'
+                AND BTRIM(reply_sender.push_name) !~ ${PHONE_PLACEHOLDER_SQL}
                 AND reply_sender.push_name <> reply_sender.id THEN BTRIM(reply_sender.push_name) END,
               CASE WHEN reply.sender_wa_id ~ '(?:^|:)\\d{6,15}@(c\\.us|s\\.whatsapp\\.net)$'
                 THEN '+' || substring(reply.sender_wa_id FROM '(?:^|:)(\\d{6,15})@')
@@ -464,6 +466,7 @@ SELECT m.id,
                 WHEN p.name IS NULL OR BTRIM(p.name) = '' OR p.name = p.id
                   OR p.name = regexp_replace(p.id, '^[^:]+:', '')
                   OR p.name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+                  OR BTRIM(p.name) ~ ${PHONE_PLACEHOLDER_SQL}
                 THEN NULL
                 ELSE BTRIM(p.name)
               END,
@@ -471,6 +474,7 @@ SELECT m.id,
                 WHEN p.push_name IS NULL OR BTRIM(p.push_name) = '' OR p.push_name = p.id
                   OR p.push_name = regexp_replace(p.id, '^[^:]+:', '')
                   OR p.push_name ~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+                  OR BTRIM(p.push_name) ~ ${PHONE_PLACEHOLDER_SQL}
                 THEN NULL
                 ELSE BTRIM(p.push_name)
               END

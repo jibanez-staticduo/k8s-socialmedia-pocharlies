@@ -21,7 +21,7 @@ import { WHATSAPP_CONVERSATION_SQL } from './lib/conversation-scope.mjs';
 import { readContactDirectory } from './lib/contact-directory.mjs';
 import { readNovedades, novedadesMediaResponse, projectNovedadesChannel } from './lib/novedades-proxy.mjs';
 import { Sessions } from './lib/sessions.mjs';
-import { CHAT_LIST_ARCHIVED_SQL, MESSAGE_LIST_BASE_SQL, MESSAGE_LIST_SQL, MESSAGE_REPLY_JOIN_SQL, MESSAGE_REPLY_SELECT_SQL, MESSAGE_VISIBLE_SQL, MESSAGE_RETAINED_SQL, DELETED_AT_SQL, isJidPlaceholder, readableChatName } from './lib/chat-names.mjs';
+import { CHAT_LIST_ARCHIVED_SQL, MESSAGE_LIST_BASE_SQL, MESSAGE_LIST_SQL, MESSAGE_REPLY_JOIN_SQL, MESSAGE_REPLY_SELECT_SQL, MESSAGE_VISIBLE_SQL, MESSAGE_RETAINED_SQL, DELETED_AT_SQL, PHONE_PLACEHOLDER_SQL, isJidPlaceholder, readableChatName } from './lib/chat-names.mjs';
 import { publicMessageInfo } from './lib/message-info.mjs';
 import { pollVoterNames } from './lib/poll-voter-names.mjs';
 import { AppState, stateItemKey } from './lib/app-state.mjs';
@@ -756,7 +756,16 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
                 m.reply_to_message_id AS "replyToMessageId", COALESCE(m.is_edited, false) AS "isEdited",
                 COALESCE(m.is_deleted, false) AS "isDeleted", ${DELETED_AT_SQL} AS "deletedAt", m.status AS "deliveryStatus",
                 ${MESSAGE_REPLY_SELECT_SQL},
-                CASE WHEN m.direction = 'OUTBOUND' THEN NULL ELSE COALESCE(p.name, p.push_name, p.id) END AS "senderName"
+                CASE WHEN m.direction = 'OUTBOUND' THEN NULL ELSE COALESCE(
+                  CASE WHEN p.name IS NOT NULL AND BTRIM(p.name) <> ''
+                    AND p.name <> p.id AND p.name <> regexp_replace(p.id, '^[^:]+:', '')
+                    AND p.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+                    AND BTRIM(p.name) !~ ${PHONE_PLACEHOLDER_SQL} THEN BTRIM(p.name) END,
+                  CASE WHEN p.push_name IS NOT NULL AND BTRIM(p.push_name) <> ''
+                    AND p.push_name <> p.id AND p.push_name <> regexp_replace(p.id, '^[^:]+:', '')
+                    AND p.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+                    AND BTRIM(p.push_name) !~ ${PHONE_PLACEHOLDER_SQL} THEN BTRIM(p.push_name) END,
+                  p.id) END AS "senderName"
            FROM messages m
            LEFT JOIN participants p ON p.id=m.sender_wa_id AND p.account=m.account
            ${MESSAGE_REPLY_JOIN_SQL}
@@ -1821,7 +1830,16 @@ export async function createApp({ env = process.env, db, fetchImpl = fetch, regi
         const rows = await query(
           `SELECT m.id, m.content AS text, m.direction = 'OUTBOUND' AS "fromMe",
                   m.wa_timestamp AS timestamp, m.message_type AS type,
-                  CASE WHEN m.direction = 'OUTBOUND' THEN NULL ELSE COALESCE(p.name, p.push_name, p.id) END AS "senderName"
+                  CASE WHEN m.direction = 'OUTBOUND' THEN NULL ELSE COALESCE(
+                    CASE WHEN p.name IS NOT NULL AND BTRIM(p.name) <> ''
+                      AND p.name <> p.id AND p.name <> regexp_replace(p.id, '^[^:]+:', '')
+                      AND p.name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+                      AND BTRIM(p.name) !~ ${PHONE_PLACEHOLDER_SQL} THEN BTRIM(p.name) END,
+                    CASE WHEN p.push_name IS NOT NULL AND BTRIM(p.push_name) <> ''
+                      AND p.push_name <> p.id AND p.push_name <> regexp_replace(p.id, '^[^:]+:', '')
+                      AND p.push_name !~ '@(lid|c\\.us|s\\.whatsapp\\.net|g\\.us|broadcast|newsletter)$'
+                      AND BTRIM(p.push_name) !~ ${PHONE_PLACEHOLDER_SQL} THEN BTRIM(p.push_name) END,
+                    p.id) END AS "senderName"
              FROM messages m
              LEFT JOIN participants p ON p.id=m.sender_wa_id AND p.account=m.account
             WHERE m.account=$1 AND m.conversation_id=ANY($2::text[]) AND m.platform='whatsapp'
